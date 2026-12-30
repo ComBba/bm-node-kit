@@ -261,3 +261,97 @@ class Launch(unittest.TestCase):
             with patch("bmkit.lab.check_blob"), self.assertRaises(ValueError):
                 self.lab.provision(root, root, self.target, "replay")
             self.assertFalse((root / "outside").exists())
+
+    def test_wrong_hardware_cases_vary_only_the_emulated_device(self):
+        for mode, flag, value, reason in [
+            ("wrong-cpu", "-cpu", "model-id=OTHER", "MISMATCH_CPU"),
+            ("wrong-nic", "-device", "e1000,netdev=net0", "MISMATCH_NIC"),
+            ("wrong-model", "-device", "model=OTHER", "MISMATCH_MODEL"),
+            ("wrong-disk", "-device", "serial=WRONG", "MISMATCH_SERIAL"),
+            ("wrong-board", "-smbios", "product=WRONG", "MISMATCH_BOARD"),
+            ("wrong-size", "-drive", "file=blank.raw", "MISMATCH_SIZE"),
+            ("reuse", "-drive", "file=blank.raw", "DISK_USED")]:
+            with self.subTest(mode=mode):
+                cmd = self.lab.qemu(self.target, "/tmp/gate.sock", mode, 12345)
+                self.assertTrue(any(value in cmd[i+1] for i, option in enumerate(cmd) if option == flag))
+                self.assertNotIn("hostfwd", " ".join(cmd))
+                log = ("BM_STOP_" + reason + "\nBM_INSTALL_ERROR\n").encode("ascii")
+                self.lab.denial(mode, log)
+                for invalid in (b"BM_STOP_NO_GRANT\nBM_INSTALL_ERROR\n", log+log,
+                                log+b"BM_GRANT_CONSUMED\n", log.splitlines()[0]):
+                    with self.assertRaises(ValueError):
+                        self.lab.denial(mode, invalid)
+
+    def test_existing_install_is_never_the_target_of_another_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "run-install").mkdir()
+            old = root / "run-install" / "blank.raw"
+            old.write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                self.lab.provision(root, root, self.target, "install")
+            self.assertEqual(old.read_bytes(), b"keep")
+
+    def test_reuse_requires_closed_verified_install_and_independent_byte_copy(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "run-install"
+            source.mkdir()
+            destination = root / "run-reuse"
+            destination.mkdir()
+            original = source / "blank.raw"
+            original.write_bytes(b"verified host")
+            digest = "d"*64
+            snapshot = self.lab.snapshot(source)
+            metadata = source / "install.comparison.json"
+            metadata.write_text(json.dumps([{}, snapshot]))
+            (source / "spent").write_text(digest + "\n")
+            with self.assertRaises((ValueError, OSError)):
+                self.lab.copy_installed(root, destination, digest)
+            self.assertFalse((destination / "blank.raw").exists())
+            (source / "install.log").write_bytes(b"BM_GRANT_CONSUMED\nBM_LATE_OK\n"
+                b"BM_FIRSTBOOT_PRELOGIN\nBM_HOST_ID synthetic\nBM_FIRSTBOOT_SSH_OK\n")
+            with self.assertRaises(ValueError):
+                self.lab.copy_installed(root, destination, "f"*64)
+            self.assertFalse((destination / "blank.raw").exists())
+            metadata.write_text(json.dumps([{}, {"blank.raw": []}]))
+            with self.assertRaises(ValueError):
+                self.lab.copy_installed(root, destination, digest)
+            self.assertFalse((destination / "blank.raw").exists())
+            metadata.write_text(json.dumps([{}, snapshot]))
+            self.lab.copy_installed(root, destination, digest)
+            copied = destination / "blank.raw"
+            self.assertNotEqual(copied.stat().st_ino, original.stat().st_ino)
+            self.assertEqual(copied.read_bytes(), original.read_bytes())
+            copied.write_bytes(b"disposable")
+            self.assertEqual(original.read_bytes(), b"verified host")
+            self.assertFalse((destination / "created").exists())
+            with self.assertRaises((ValueError, FileExistsError)):
+                self.lab.copy_installed(root, destination, digest)
+            self.assertEqual(copied.read_bytes(), b"disposable")
+
+    def test_preflight_must_compare_receipt_to_iso_manifest_and_efi(self):
+        from unittest.mock import patch
+        import json
+        manifest = {"hardware": self.target, "plan": "a"*64, "files": {"test": "b"*64}}
+        body = json.dumps(manifest, sort_keys=True).encode()
+        receipt = {"hardware": self.target, "plan": manifest["plan"],
+                   "manifest": hashlib.sha256(body).hexdigest(),
+                   "efi": "056ff3b6fb3beebdf108b207ff727ba569088f3e26848bbd93849037f2f4f051"}
+
+        def extract(*args):
+            self.assertEqual(args[-2], "/bm/manifest.json")
+            args[-1].write_bytes(body)
+
+        with tempfile.TemporaryDirectory() as tmp, patch("bmkit.lab.xorriso", side_effect=extract), \
+             patch("bmkit.lab.efi", return_value=receipt["efi"]) as partition:
+            root = Path(tmp).resolve()
+            self.lab.confirm_metadata(root, receipt)
+            for changes in ({"efi": "c"*64}, {"manifest": "c"*64}, {"plan": "c"*64},
+                            {"hardware": self.target | {"blank": False}}):
+                with self.assertRaises(ValueError):
+                    self.lab.confirm_metadata(root, receipt | changes)
+            partition.return_value = "d"*64
+            with self.assertRaises(ValueError):
+                self.lab.confirm_metadata(root, receipt | {"efi": "d"*64})

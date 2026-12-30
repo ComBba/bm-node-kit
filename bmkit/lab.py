@@ -20,6 +20,7 @@ from .monitor import Monitor, compare, wait_for_shutdown
 from .validation import Invalid, load, require
 from .supply import check_blob, external_root
 from .plan import plans
+from .prepare import efi, xorriso
 
 
 def new_disk(base, target):
@@ -65,8 +66,19 @@ FIRMWARE = {
     "OVMF_CODE_4M.ms.fd": (3653632, "1286f2a3217d09b374d05951355d7a561c8bacecd74845c8a1fbb71a48c0de8d"),
     "OVMF_VARS_4M.ms.fd": (540672, "a9b2b13aba3d4629593913471af7545bd8eef1d414f33cab4c86fff7d5bc09b9"),
 }
-CASES = ("install", "missing", "wrong-board", "wrong-disk", "extra", "existing", "interrupt",
-         "replay")
+DENIALS = {
+    "wrong-board": "MISMATCH_BOARD", "wrong-cpu": "MISMATCH_CPU", "wrong-nic": "MISMATCH_NIC",
+    "wrong-model": "MISMATCH_MODEL", "wrong-disk": "MISMATCH_SERIAL", "wrong-size": "MISMATCH_SIZE",
+    "extra": "DISK_COUNT", "existing": "NO_GRANT", "missing": "NO_GRANT",
+    "replay": "NO_GRANT", "reuse": "DISK_USED",
+}
+CASES = ("install", "interrupt", *DENIALS)
+
+
+def denial(case, log):
+    reason = ("BM_STOP_" + DENIALS[case]).encode("ascii")
+    require(re.findall(rb"BM_STOP_[A-Z_0-9]+", log) == [reason] and b"BM_INSTALL_ERROR" in log
+            and b"BM_GRANT_CONSUMED" not in log, "NO_STOP")
 
 
 def preflight(root, record, node, release, sha256):
@@ -83,6 +95,20 @@ def preflight(root, record, node, release, sha256):
     return target
 
 
+def confirm_metadata(root, record):
+    # 영수증에서 받은 항목을 승인된 원본의 EFI 및 산출물에 실린 값과 다시 비교한다.
+    image = root / "lab.iso"
+    expected = "056ff3b6fb3beebdf108b207ff727ba569088f3e26848bbd93849037f2f4f051"
+    require(record["efi"] == expected and efi(image) == expected, "EFI_CHANGED")
+    with tempfile.TemporaryDirectory() as tmp:
+        file = Path(tmp) / "manifest.json"
+        xorriso(image, "-osirrox", "on", "-extract", "/bm/manifest.json", file)
+        require(labguard.checksum(file) == record["manifest"], "MANIFEST")
+        manifest = load(file, outside=True)
+    require(manifest["hardware"] == record["hardware"] and manifest["plan"] == record["plan"],
+            "MANIFEST")
+
+
 def recheck(root, record, node, release, sha256):
     current = load(root / "receipt.json", outside=True)
     require(current == record, "INPUT_CHANGED")
@@ -96,9 +122,12 @@ def qemu(target, channel, case, port):
     forward = f",hostfwd=tcp:127.0.0.1:{port}-:22" if case == "install" else ""
     board = "WRONG" if case == "wrong-board" else target["board"]
     serial = "WRONG" if case == "wrong-disk" else target["short"]
+    cpu = "max,model-id=OTHER" if case == "wrong-cpu" else "max"
+    nic = "e1000" if case == "wrong-nic" else "e1000e"
+    model = ",model=OTHER" if case == "wrong-model" else ""
     args = [
         "qemu-system-x86_64", "-machine", "q35,smm=on",
-        "-accel", "tcg,thread=multi,tb-size=512", "-cpu", "max", "-m", "5120", "-smp", "2",
+        "-accel", "tcg,thread=multi,tb-size=512", "-cpu", cpu, "-m", "5120", "-smp", "2",
         "-display", "none", "-monitor", "none", "-qmp", "stdio", "-S", "-no-shutdown",
         "-serial", "file:" + case + ".log",
         "-global", "driver=cfi.pflash01,property=secure,value=on",
@@ -106,8 +135,8 @@ def qemu(target, channel, case, port):
         "-drive", "if=pflash,unit=1,format=raw,file=OVMF_VARS_4M.ms.fd",
         "-smbios", f"type=2,manufacturer=BM-LAB,product={board}",
         "-drive", "if=none,id=target,file=blank.raw,format=raw",
-        "-device", f"nvme,drive=target,serial={serial}",
-        "-netdev", "user,id=net0,restrict=on,ipv6=off" + forward, "-device", "e1000e,netdev=net0",
+        "-device", f"nvme,drive=target,serial={serial}{model}",
+        "-netdev", "user,id=net0,restrict=on,ipv6=off" + forward, "-device", f"{nic},netdev=net0",
         "-drive", "if=ide,media=cdrom,readonly=on,file=../lab.iso,format=raw",
         "-boot", "order=c,once=d", "-device", "virtio-serial-pci",
         "-chardev", "socket,id=control,path=" + channel,
@@ -138,7 +167,12 @@ def provision(root, firmware, target, case):
         check_blob(firmware, name, pin)
         shutil.copyfile(firmware / name, folder / name)
         check_blob(folder, name, pin)
+    if case == "reuse":
+        return folder
     disk = new_disk(folder, target)
+    if case == "wrong-size":
+        with disk.open("r+b") as out:
+            out.truncate(target["size"] - 1024**3)
     if case == "extra":
         with (folder / "extra.raw").open("xb") as out:
             out.truncate(1024**3)
@@ -211,12 +245,37 @@ def boot_order(log):
     require(offsets == sorted(offsets), "ORDER")
 
 
+def copy_installed(root, destination, digest):
+    # 종료 후 기록과 다시 맞춘 설치본의 별도 사본만 쓴다. 허가용 created 표식은 만들지 않는다.
+    folder = root / "run-install"
+    source = folder / "blank.raw"
+    disk = destination / "blank.raw"
+    require(folder.resolve() == folder and destination.resolve() == destination and
+            destination == root / "run-reuse" and not disk.exists() and not disk.is_symlink(),
+            "REUSE")
+    for name in ("spent", "install.log", "install.comparison.json"):
+        entry = (folder / name).lstat()
+        require(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1, "REUSE")
+    require((folder / "spent").read_bytes() == (digest + "\n").encode("ascii"), "PROVENANCE")
+    boot_order((folder / "install.log").read_bytes())
+    _, recorded = load(folder / "install.comparison.json", outside=True)
+    require(set(recorded) == {"blank.raw"} and snapshot(folder) == recorded, "POST_INSTALL")
+    options = ["-c", "-n"] if sys.platform == "darwin" else ["--reflink=auto", "--sparse=always", "-n"]
+    subprocess.run(["cp", *options, source, disk], capture_output=True, check=True, timeout=1200)
+    require(not source.samefile(disk) and snapshot(destination)["blank.raw"][-1]
+            == recorded["blank.raw"][-1], "COPY")
+
+
 def run(prepared, firmware, node, release, sha256, case):
     root = external_root(prepared)
     record = load(root / "receipt.json", outside=True)
     target = preflight(root, record, node, release, sha256)
+    confirm_metadata(root, record)
     require(shutil.disk_usage(root).free >= 16 * 1024**3, "SPACE")
     folder = provision(root, external_root(firmware), target, case)
+    if case == "reuse":
+        copy_installed(root, folder, record["manifest"])
+        require((folder / "blank.raw").stat().st_size == target["size"], "POST_INSTALL")
     before = snapshot(folder)
     def confirm():
         recheck(root, record, node, release, sha256)
@@ -269,7 +328,7 @@ def run(prepared, firmware, node, release, sha256, case):
         if case == "interrupt":
             require((folder / "spent").is_file() and b"BM_PAYLOAD_OK" in serial, "INTERRUPT")
         else:
-            require(b"BM_STOP_" in serial and b"BM_INSTALL_ERROR" in serial, "NO_STOP")
+            denial(case, serial)
         if case == "existing":
             with (folder / "blank.raw").open("rb") as f:
                 f.seek(-1, os.SEEK_END)

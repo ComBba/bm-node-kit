@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-from .lab import boot_order, preflight
+from .lab import boot_order, confirm_metadata, preflight
 from .offline import inputs
 from .supply import external_root, release_files
 from .validation import Invalid, load, require
@@ -84,6 +84,7 @@ def connect(prepared, node, release, sha256):
     root = external_root(prepared)
     record = load(root / "receipt.json", outside=True)
     preflight(root, record, node, release, sha256)
+    confirm_metadata(root, record)
     folder = root / "run-install"
     require(folder.resolve() == folder and folder.is_dir() and (folder / "spent").is_file()
             and (folder / "spent").read_text().strip() == record["manifest"], "PROVENANCE")
