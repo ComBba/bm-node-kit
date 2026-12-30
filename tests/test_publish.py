@@ -67,9 +67,93 @@ class Publish(unittest.TestCase):
         self.commit()
         self.audit("IDENTITY", "--history")
 
+    def test_quoted_secrets_and_carrier_addresses(self):
+        value = "SENTINEL" + "9" * 12
+        for key in ["password", "api_key", "access_token", "accessToken", "refreshToken",
+                    "apiToken", "clientSecret", "AuthKey", "private-key", "secret"]:
+            for pattern in ['"{}": "{}"', "'{}': '{}'", '{} = "{}"']:
+                self.doc.write_text(pattern.format(key, value))
+                self.commit()
+                with self.subTest(key=key, syntax=pattern[:1]):
+                    self.audit("SECRET")
+        for address in ["64.0.0", "75.60.32", "127.255.255"]:
+            self.doc.write_text("ip=100." + address)
+            self.commit()
+            with self.subTest(address=address):
+                self.audit("PRIVATE")
+
+    def test_benign_boundaries(self):
+        value = " ".join("100." + rest for rest in
+                         ["63.255.255", "128.0.0", "64.256.3", "64.0.256"])
+        self.doc.write_text(value + ' "token_count": "20" "password": "" ' +
+                            ' "authkey": null ' + 'token = calculate()')
+        self.commit()
+        self.audit("PASS", "--history")
+
+    def test_normal_field_names_empty_values_and_calls(self):
+        pairs = [("password_hint", "harmless"), ("nonsecret", "documentation"),
+                 ("DB_PASSWORD_RESET", "manual-only"), ("OPENAI_API_KEY_NAME", "example"),
+                 ("user_password", ""), ("token_count", "1234567890")]
+        self.doc.write_text("\n".join(f"{name} = '{value}'" for name, value in pairs)
+                            + "\nDB_PASSWORD = os.getenv('fixture')\n"
+                            + "user_password = make_password()\n"
+                            + "token: null\n")
+        self.commit()
+        self.audit("PASS", "--history")
+
+    def test_allowlist_is_bound_to_each_commit_including_renames(self):
+        listing = self.path / "PUBLIC.txt"
+        moved = self.doc.rename(self.path / "old.md")
+        listing.write_text("PUBLIC.txt\nold.md\n")
+        self.commit()
+        moved.unlink()
+        listing.write_text("PUBLIC.txt\n")
+        self.commit()
+        self.audit("PASS", "--history")
+
+    def test_later_allowlisting_cannot_clean_unlisted_history(self):
+        extra = self.path / "SENTINEL.md"
+        extra.write_text("public")
+        self.commit()
+        (self.path / "PUBLIC.txt").write_text("PUBLIC.txt\nREADME.md\nSENTINEL.md\n")
+        self.commit()
+        self.audit("PASS")
+        self.audit("ALLOWLIST", "--history")
+
+    def test_secret_in_commit_message_stays_redacted(self):
+        message = '{} = "{}"'.format("api_key", "SENTINEL" + "9" * 12)
+        self.git("commit", "--allow-empty", "-qm", message)
+        self.audit("PASS")
+        self.audit("SECRET", "--history")
+
     def test_local_path_and_binary_refused(self):
         for data, code in [(b"/Users/" + b"SENTINEL/file", "PRIVATE"),
                            (b"unexpected\x00bytes", "BINARY")]:
             self.doc.write_bytes(data)
             self.commit()
             self.audit(code)
+
+
+def sensitive_example(field, separator, value):
+    def check(self):
+        self.doc.write_text(field + separator + value + "\n")
+        self.commit()
+        with self.subTest(revision="current"):
+            self.audit("SECRET")
+        self.doc.write_text("restored\n")
+        self.commit()
+        self.audit("PASS")
+        with self.subTest(revision="history"):
+            self.audit("SECRET", "--history")
+    return check
+
+
+for label, field, separator, value in [
+    ("hash", "password", ": ", "$6$SENTINEL$" + "a"*20),
+    ("punctuation", "passwd", "=", "SENTINEL@!9"),
+    ("token", "token", ": ", "SENTINEL:token:1"),
+    ("database", "DB_PASSWORD", "=", "SENTINEL_12345"),
+    ("provider", '"OPENAI_API_KEY"', ": ", '"SENTINEL_12345"'),
+    ("user", "'user_password'", ": ", "'SENTINEL_12345'"),
+]:
+    setattr(Publish, "test_sensitive_" + label, sensitive_example(field, separator, value))

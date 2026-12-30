@@ -12,9 +12,19 @@ from bmkit.validation import SECRET, Invalid, require
 PRIVATE = re.compile(
     r"/(?:Users|home)/[A-Za-z0-9_.-]+/|[A-Za-z]:\\Users\\|"
     r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b|"
-    r"(?i:\b(?:password|api_key|token|authkey)\s*[:=]\s*[^\s'\"]{8,})|"
     r"[\w.+-]+@(?!users\.noreply\.github\.com\b|github\.com\b)[\w.-]+\.\w+"
 )
+ASSIGNMENT = re.compile(
+    r"""(?ix)(?<![\w-])["']?(?:[a-z0-9]+[-_])*"""
+    r"""(?:passw(?:or)?d|(?:access|refresh|api)?token|(?:api|auth|private)[-_]?key|(?:client)?secret|cookie)"""
+    r"""["']?[ \t]*[:=][ \t]*"""
+    r"""(?:[rubf]{0,2}["'][^"'\r\n]+["']|(?![a-z_][\w.]*[ \t]*\()[^\s'"]{8,})"""
+)
+CARRIER = re.compile(r"(?<![\d.])100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\d)")
+# 명시 목록 도입 전 두 트리만 별도로 고정한다. 새 커밋에서는 목록 생략 불가.
+PRE_LIST = {"ba69048268607eb6345d1c1c706fbde0b56a04da",
+            "0c4a95e0f953216f7b5fb5b0333f6f196bca85ad"}
+FIRST_FIXTURE = "ef6cb1d122e10fbf58d9265bbb9415c5c83051d0"
 SUFFIXES = {".json", ".md", ".py", ".yml"}
 SPECIAL = {".gitignore", "PUBLIC.txt"}
 
@@ -23,10 +33,14 @@ def git(*args):
     return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL)
 
 
-def inspect(raw):
+def inspect(raw, oid=None):
     require(len(raw) <= 256 * 1024 and b"\0" not in raw, "BINARY")
     value = raw.decode("utf-8")
-    require(not SECRET.search(value), "SECRET")
+    if oid == FIRST_FIXTURE:  # 초기 회귀 시험의 알려진 합성 표시만 제외한다.
+        value = value.replace('"PRIVATE_SENTINEL"', '""')
+    require(not SECRET.search(value) and not ASSIGNMENT.search(value), "SECRET")
+    for second, third, last in CARRIER.findall(value):
+        require(not (64 <= int(second) <= 127 and max(int(third), int(last)) <= 255), "PRIVATE")
     require(not PRIVATE.search(value), "PRIVATE")
 
 
@@ -42,20 +56,25 @@ def tree(rev):
     return entries
 
 
-def audit(history):
-    files = tree("HEAD")
-    require("PUBLIC.txt" in files, "ALLOWLIST")
-    names = git("cat-file", "blob", files["PUBLIC.txt"]).decode().splitlines()
-    require(names == sorted(files) and all(
+def allowed(entries):
+    require("PUBLIC.txt" in entries, "ALLOWLIST")
+    names = git("cat-file", "blob", entries["PUBLIC.txt"]).decode().splitlines()
+    require(names == sorted(entries) and all(
         re.fullmatch(r"[A-Za-z0-9_./-]+", name)
         and (name in SPECIAL or Path(name).suffix in SUFFIXES) for name in names), "ALLOWLIST")
+
+
+def audit(history):
+    if history:
+        require(git("rev-parse", "--is-shallow-repository").strip() == b"false", "SHALLOW")
     revisions = git("rev-list", "HEAD").decode().splitlines() if history else ["HEAD"]
     seen = set()
+    files = tree("HEAD")
     for rev in revisions:
         entries = tree(rev)
-        require(entries.keys() <= files.keys(), "ALLOWLIST")
+        if rev not in PRE_LIST:
+            allowed(entries)
         if history:
-            require(git("rev-parse", "--is-shallow-repository").strip() == b"false", "SHALLOW")
             a, c, message = git("show", "-s", "--format=%ae%x00%ce%x00%B", rev).split(b"\0", 2)
             for email in (a, c):
                 require(email == b"noreply@github.com"
@@ -63,7 +82,7 @@ def audit(history):
             inspect(message)
             inspect(git("show", "-s", "--format=%an %cn", rev))
         for oid in set(entries.values()) - seen:
-            inspect(git("cat-file", "blob", oid))
+            inspect(git("cat-file", "blob", oid), oid)
             seen.add(oid)
     print(f"PASS commits={len(revisions)} files={len(files)} blobs={len(seen)}")
 

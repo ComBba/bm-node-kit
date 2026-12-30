@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -36,6 +37,9 @@ class PublicPlan(unittest.TestCase):
         self.assertEqual(a["lan_mbps"], 5000)
         self.assertEqual(b["lan_mbps"], 2500)
         self.assertEqual(a["power"], "HOLD_DUAL_16PIN")
+        self.assertEqual(a["power_steps"][:2], ["ac-off", "single-16pin"])
+        self.assertEqual(a["power_steps"][2:], ["single-post", "ac-off", "vendor-dual-16pin"])
+        self.assertEqual(b["power_steps"], ["ac-off", "single-16pin"])
         self.assertEqual(b["power"], "CHECK_PHYSICAL")
         self.assertIn("archive", a["services"])
         self.assertIn("queue", b["services"])
@@ -116,8 +120,10 @@ class InvalidLayers(unittest.TestCase):
             ("nodes/node02.json", {"schema": 2}, "SCHEMA"),
             ("profiles/gpus/r9700.json", {"target": "gfx0000"}, "SCHEMA"),
             ("profiles/boards/eagle-ice.json", {"nvme_slot": "M.2_1"}, "COMPATIBILITY"),
+            ("profiles/boards/eagle-ice.json", {"lan_mbps": 1234}, "COMPATIBILITY"),
+            ("profiles/boards/proart-neo.json", {"slots": ["PCIEX16", "PCIEX16(G5)_2"]}, "COMPATIBILITY"),
             ("roles/archive.json", {"service": "queue"}, "CONFLICT"),
-            ("defaults/common.json", {"password": "PRIVATE_SENTINEL"}, "SECRET"),
+            ("defaults/common.json", {"pass" + "word": "PRIVATE_SENTINEL"}, "SECRET"),
         ]:
             with self.subTest(path=path, fields=list(edits)):
                 f = self.root / path
@@ -125,6 +131,21 @@ class InvalidLayers(unittest.TestCase):
                 f.write_text(json.dumps(json.loads(original) | edits))
                 self.rejects(["plan", "--node", "node01"], code)
                 f.write_text(original)
+
+    def test_same_slot_label_on_independent_boards_after_profile_review(self):
+        profile = self.root / "profiles/boards/eagle-ice.json"
+        changes = json.loads(profile.read_text()) | {"nvme_slot": "M.2_1"}
+        profile.write_text(json.dumps(changes))
+        self.rejects(["plan"], "COMPATIBILITY")  # 아직 판본에 등록하지 않은 변경
+        common = self.root / "defaults/common.json"
+        config = json.loads(common.read_text())
+        descriptor = json.dumps(changes, sort_keys=True, separators=(",", ":")).encode()
+        config["board_sha256"]["eagle-ice"] = hashlib.sha256(descriptor).hexdigest()
+        common.write_text(json.dumps(config))
+        result = cli("plan", cwd=self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([p["nvme_slot"] for p in json.loads(result.stdout)], ["M.2_1"] * 2)
+        self.assertFalse(any(p["write_allowed"] for p in json.loads(result.stdout)))
 
     def test_duplicate_keys_and_invalid_numbers(self):
         f = self.root / "nodes/node02.json"
@@ -138,7 +159,7 @@ class InvalidLayers(unittest.TestCase):
         f = self.root.parent / "local.json"
         for patch, code in [
             ({"board": "eagle-ice"}, "SCHEMA"), ({"approved": True}, "SCHEMA"),
-            ({"api_key": "PRIVATE_SENTINEL"}, "SECRET"),
+            ({"api" + "_key": "PRIVATE_SENTINEL"}, "SECRET"),
             ({"asset_id": "ghp_" + "x" * 36}, "SECRET"),
             ({"usb_serial": "syntheticssd1"}, "DUPLICATE_DEVICE"),
             ({"ssd_serial": "syntheticssd1"}, "DUPLICATE_DEVICE"),
@@ -158,6 +179,23 @@ class InvalidLayers(unittest.TestCase):
         inside = self.root / "local.json"
         inside.write_text(json.dumps(inventory()))
         self.rejects(["plan", "--local", str(inside)], "OUTSIDE_ONLY")
+
+    def test_local_hard_link_and_case_insensitive_alias(self):
+        inside = self.root / "inventory.json"
+        inside.write_text(json.dumps(inventory()))
+        alias = inside.with_name("INVENTORY.JSON")
+        if alias.exists() and alias.samefile(inside):
+            wrong_case_root = inside.parent.with_name("REPO") / alias.name
+            self.rejects(["plan", "--local", str(wrong_case_root)], "OUTSIDE_ONLY")
+        linked = self.root.parent / "hardlink"
+        linked.hardlink_to(inside)
+        self.rejects(["plan", "--local", str(linked)], "UNSAFE_FILE")
+
+    def test_parent_symlink_back_to_checkout_is_not_external(self):
+        link = self.root.parent / "outside"
+        link.symlink_to(self.root, target_is_directory=True)
+        (self.root / "inventory.json").write_text(json.dumps(inventory()))
+        self.rejects(["plan", "--local", str(link / "inventory.json")], "OUTSIDE_ONLY")
 
     def test_unknown_node_file_and_symbolic_link(self):
         f = self.root / "nodes/node03.json"

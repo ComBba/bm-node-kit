@@ -15,6 +15,14 @@
       "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
     },
     "gpu_count": { "type": "integer", "minimum": 0, "maximum": 16 },
+    "wiring": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "string",
+        "enum": ["ac-off", "single-16pin", "single-post", "vendor-dual-16pin"]
+      }
+    },
     "nic": { "type": "boolean" },
     "compatible": { "type": "boolean" },
     "disks": {
@@ -110,6 +118,7 @@
     "board",
     "cpu",
     "gpu_count",
+    "wiring",
     "nic",
     "compatible",
     "disks",
