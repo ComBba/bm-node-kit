@@ -14,6 +14,8 @@ def simulate(plan, identity, facts):
         return result("STOP", ["NO_APPROVAL"])
 
     reasons = []
+    if facts["wiring"] != plan["power_steps"]:
+        reasons.append("WIRING")
     for key in ("node", "board", "cpu"):
         if facts[key] != plan["name" if key == "node" else key]:
             reasons.append(key.upper())
@@ -44,11 +46,11 @@ def simulate(plan, identity, facts):
     if reasons:
         return result("STOP", reasons)
     if not facts["dhcp"]:
-        return result("WAIT", ["DHCP"])
+        return result("WAIT", ["DHCP"] + remote)
     if facts["gpu_count"] != plan["gpu_count"]:
-        return result("SSH_ONLY", ["GPU_COUNT"])
+        return result("SSH_ONLY", ["GPU_COUNT"] + remote)
     if not facts["online"] and not facts["orca_cached"]:
-        return result("SSH_ONLY", ["ORCA"])
+        return result("SSH_ONLY", ["ORCA"] + remote)
     if not facts["authenticated"]:
-        return result("WAIT", ["AUTH"])
+        return result("WAIT", ["AUTH"] + remote)
     return result("LOCAL" if remote else "NEXT", remote)

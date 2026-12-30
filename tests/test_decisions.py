@@ -16,6 +16,7 @@ def observation(node="node02"):
         node=node, board="proart-neo" if dual else "eagle-ice",
         cpu="ryzen-9-9900x" if dual else "ryzen-9-7900",
         gpu_count=2 if dual else 1, nic=True, compatible=True,
+        wiring=["ac-off", "single-16pin"] + (["single-post", "ac-off", "vendor-dual-16pin"] if dual else []),
         disks=[dict(model="990-evo-plus-2tb", serial=serial, bus="nvme",
                     blank=True, bytes=2_000_398_934_016)],
         approval=dict(node=node, serial=serial, release="noble-r9700-v1"),
@@ -74,6 +75,7 @@ class Scenario(unittest.TestCase):
         self.assertTrue(packet["synthetic"])
         if reason:
             self.assertEqual(packet["reasons"][0], reason)
+        return packet["reasons"]
         self.assertNotIn("SYNTHETICSSD", result.stdout + result.stderr)
 
 
@@ -116,6 +118,27 @@ class MixedErrors(Scenario):
         ]:
             with self.subTest(expected=cause):
                 self.assess("node02", patch, outcome, cause)
+
+    def test_remote_issues_survive_degraded_outcomes(self):
+        failed = dict(remote_release="old", remote_verified=False)
+        for edits, outcome, why in [(dict(gpu_count=0), "SSH_ONLY", "GPU_COUNT"),
+                                    (dict(dhcp=False), "WAIT", "DHCP"),
+                                    (dict(authenticated=False), "WAIT", "AUTH")]:
+            reasons = self.assess("node02", failed | edits, outcome, why)
+            self.assertEqual(reasons, [why, "REMOTE_VERSION", "REMOTE_SIGNATURE"])
+
+    def test_orca_online_and_case_folded_disk_identity(self):
+        self.assess("node02", dict(orca_cached=False), "NEXT", None)
+        self.assess("node02", dict(disks=disk()+disk(serial="syntheticssd2")),
+                    "STOP", "DUPLICATE_DEVICE")
+
+    def test_wiring_order_never_overrides_denial(self):
+        for steps in [[], ["single-16pin"], ["ac-off", "single-16pin"],
+                      ["ac-off", "single-16pin", "single-post", "vendor-dual-16pin"],
+                      ["ac-off", "single-16pin", "ac-off", "single-post", "vendor-dual-16pin"]]:
+            self.assess("node01", dict(wiring=steps), "STOP", "WIRING")
+        self.assess("node02", dict(wiring=[]), "STOP", "WIRING")
+        self.assess("node01", dict(wiring=[], approval=None), "STOP", "NO_APPROVAL")
 
     def test_malformed_facts_fail_closed(self):
         for patch in [dict(approval=True), dict(nic=1), dict(key_present="yes"),

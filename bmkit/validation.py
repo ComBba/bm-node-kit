@@ -58,14 +58,16 @@ def load(path, *, outside=False):
     require(not path.is_symlink(), "UNSAFE_FILE")
     resolved = path.resolve(strict=True)
     if outside:
-        require(not resolved.is_relative_to(ROOT), "OUTSIDE_ONLY")
+        # APFS에서는 대소문자만 다른 경로가 같은 디렉터리를 가리킬 수 있다.
+        require(not any(parent.samefile(ROOT) for parent in resolved.parents), "OUTSIDE_ONLY")
     else:
         require(path == resolved and resolved.is_relative_to(ROOT), "UNSAFE_FILE")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    require(stat.S_ISREG(resolved.stat().st_mode), "UNSAFE_FILE")
+    before = resolved.stat()
+    require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "UNSAFE_FILE")
     with os.fdopen(os.open(resolved, flags), "rb") as stream:
         info = os.fstat(stream.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "UNSAFE_FILE")
+        require(os.path.samestat(before, info) and info.st_nlink == 1, "UNSAFE_FILE")
         raw = stream.read(LIMIT + 1)
     require(len(raw) <= LIMIT, "TOO_LARGE")
     try:

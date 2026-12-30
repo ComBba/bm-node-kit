@@ -67,6 +67,53 @@ class Publish(unittest.TestCase):
         self.commit()
         self.audit("IDENTITY", "--history")
 
+    def test_quoted_secrets_and_carrier_addresses(self):
+        value = "SENTINEL" + "9" * 12
+        for key in ["password", "api_key", "access_token", "AuthKey", "private-key", "secret"]:
+            for pattern in ['"{}": "{}"', "'{}': '{}'", '{} = "{}"']:
+                self.doc.write_text(pattern.format(key, value))
+                self.commit()
+                with self.subTest(key=key, syntax=pattern[:1]):
+                    self.audit("SECRET")
+        for address in ["64.0.0", "75.60.32", "127.255.255"]:
+            self.doc.write_text("ip=100." + address)
+            self.commit()
+            with self.subTest(address=address):
+                self.audit("PRIVATE")
+
+    def test_benign_boundaries(self):
+        value = " ".join("100." + rest for rest in
+                         ["63.255.255", "128.0.0", "64.256.3", "64.0.256"])
+        self.doc.write_text(value + ' "token_count": "20" "password": "" ' +
+                            ' "authkey": null ' + 'token = calculate()')
+        self.commit()
+        self.audit("PASS", "--history")
+
+    def test_allowlist_is_bound_to_each_commit_including_renames(self):
+        listing = self.path / "PUBLIC.txt"
+        moved = self.doc.rename(self.path / "old.md")
+        listing.write_text("PUBLIC.txt\nold.md\n")
+        self.commit()
+        moved.unlink()
+        listing.write_text("PUBLIC.txt\n")
+        self.commit()
+        self.audit("PASS", "--history")
+
+    def test_later_allowlisting_cannot_clean_unlisted_history(self):
+        extra = self.path / "SENTINEL.md"
+        extra.write_text("public")
+        self.commit()
+        (self.path / "PUBLIC.txt").write_text("PUBLIC.txt\nREADME.md\nSENTINEL.md\n")
+        self.commit()
+        self.audit("PASS")
+        self.audit("ALLOWLIST", "--history")
+
+    def test_secret_in_commit_message_stays_redacted(self):
+        message = '{} = "{}"'.format("api_key", "SENTINEL" + "9" * 12)
+        self.git("commit", "--allow-empty", "-qm", message)
+        self.audit("PASS")
+        self.audit("SECRET", "--history")
+
     def test_local_path_and_binary_refused(self):
         for data, code in [(b"/Users/" + b"SENTINEL/file", "PRIVATE"),
                            (b"unexpected\x00bytes", "BINARY")]:

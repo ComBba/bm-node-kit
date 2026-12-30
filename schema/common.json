@@ -3,6 +3,15 @@
   "type": "object",
   "properties": {
     "schema": { "type": "integer", "const": 1 },
+    "board_sha256": {
+      "type": "object",
+      "properties": {
+        "eagle-ice": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "proart-neo": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["eagle-ice", "proart-neo"],
+      "additionalProperties": false
+    },
     "architecture": { "type": "string", "const": "amd64" },
     "os": { "type": "string", "const": "ubuntu-24.04.5.1-desktop" },
     "release": { "type": "string", "const": "noble-r9700-v1" },
@@ -24,6 +33,7 @@
   },
   "required": [
     "schema",
+    "board_sha256",
     "architecture",
     "os",
     "release",

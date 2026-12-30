@@ -1,14 +1,11 @@
 """두 노드 전체의 무결성을 확인한 뒤 공개 필드만 반환한다."""
 
+import hashlib
+import json
+
 from .validation import ROOT, read, require
 
 NODES = ("node01", "node02")
-# 부품별 허용 조합. 물리적인 확인이나 설치 승인과 분리한다.
-BOARDS = {
-    "proart-neo": ("ryzen-9-9900x", 2, "M.2_1", 5000,
-                   ["PCIEX16(G5)_1", "PCIEX16(G5)_2"], "archive"),
-    "eagle-ice": ("ryzen-9-7900", 1, "M2A_CPU", 2500, ["PCIEX16"], "queue"),
-}
 ROLE_SLOTS = {"worker": "compute", "queue": "coordinator", "archive": "coordinator"}
 
 
@@ -36,12 +33,16 @@ def identities(path):
 def plans(local=None):
     base = _catalog("common", "defaults", ["common"])["common"]
     require(base["services"] == ["ssh", "sftp", "codex"], "COMPATIBILITY")
-    boards = _catalog("board", "profiles/boards", BOARDS)
+    board_pins = base.pop("board_sha256")
+    boards = _catalog("board", "profiles/boards", board_pins)
     gpus = _catalog("gpu", "profiles/gpus", ["r9700"])
     for name, board in boards.items():
-        actual = tuple(board[key] for key in
-                       ("cpu", "capacity", "nvme_slot", "lan_mbps", "slots", "function"))
-        require(actual == BOARDS[name] and board["gpu"] in gpus, "COMPATIBILITY")
+        canonical = json.dumps(board, sort_keys=True, separators=(",", ":")).encode()
+        require(hashlib.sha256(canonical).hexdigest() == board_pins[name], "COMPATIBILITY")
+        require(len(board["slots"]) == board["capacity"] and board["gpu"] in gpus,
+                "COMPATIBILITY")
+    for field in ("nvme_slot", "function"):
+        require(len({board[field] for board in boards.values()}) == len(boards), "COMPATIBILITY")
     roles = _catalog("role", "roles", ROLE_SLOTS)
     for name, role in roles.items():
         require(role["service"] == name and role["exclusive"] == ROLE_SLOTS[name], "CONFLICT")
@@ -73,6 +74,8 @@ def plans(local=None):
             "slots": board["slots"], "gpu_target": gpu["target"],
             "gpu_memory_gib": gpu["memory_gib"], "connector": gpu["connector"],
             "power": "HOLD_DUAL_16PIN" if node["gpu_count"] > 1 else "CHECK_PHYSICAL",
+            "power_steps": ["ac-off", "single-16pin"] + (
+                ["single-post", "ac-off", "vendor-dual-16pin"] if node["gpu_count"] > 1 else []),
             "identified": local is not None, "write_allowed": False,
             "verdict": "STOP", "reasons": ["NO_APPROVAL"],
         })

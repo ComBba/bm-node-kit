@@ -16,9 +16,19 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: 전체 이력 비밀 검사
+        run: |
+          cd "$RUNNER_TEMP"
+          archive=gitleaks_8.30.0_linux_x64.tar.gz
+          curl --fail --silent --show-error --location --proto '=https' --max-time 90 --retry 2 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/$archive" -o "$archive"
+          echo "79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e  $archive" | sha256sum -c -
+          tar -xzf "$archive" gitleaks
+          ./gitleaks git --redact=100 --ignore-gitleaks-allow --log-opts=HEAD "$GITHUB_WORKSPACE"
       - name: 공개 파일과 합성 입력 검사
         run: |
-          python3 -B tools/public.py
+          python3 -B tools/public.py --history
           python3 -B -m unittest discover -s tests -v
       - name: 두 계획과 모의 빌드 비교
         run: |
