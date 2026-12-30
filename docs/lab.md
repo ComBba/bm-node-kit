@@ -4,7 +4,7 @@
 
 ## 준비와 부팅
 
-[공급물 169개와 서명](supply.md)을 검증한 보존 사본이 필요하다. Python 3.12, OpenSSH 도구, GnuPG의 gpgv, Cosign 3.1.7, xorriso 1.5.6과 x86_64 QEMU를 준비한다. 시험은 관리자 권한 없이 수행한다. 아래 환경 변수는 저장소 밖의 접근이 제한된 전용 경로다. 부모 경로는 미리 만들고 `BM_OUT` 자체는 새 디렉터리 이름으로 둔다. 원본, 동시 시험, 가상 디스크의 최대 크기와 작업 여유를 함께 계산한다.
+[공급물 169개와 서명](supply.md)을 검증한 보존 사본이 필요하다. Python 3.12, OpenSSH 도구, GnuPG의 gpgv, Cosign 3.1.7, xorriso 1.5.6과 log 추적을 지원하는 x86_64 QEMU 11.1.2를 준비한다. 새 가상 시험은 QMP가 보고하는 이 판본과 아래 이벤트 8개를 요구한다. 시험은 관리자 권한 없이 수행한다. 아래 환경 변수는 저장소 밖의 접근이 제한된 전용 경로다. 부모 경로는 미리 만들고 `BM_OUT` 자체는 새 디렉터리 이름으로 둔다. 원본, 동시 시험, 가상 디스크의 최대 크기와 작업 여유를 함께 계산한다.
 
 ```sh
 umask 077
@@ -104,28 +104,34 @@ python3 -B -m bmkit.labcheck --prepared "$BM_OUT" --node node02 \
 
 QEMU 11.1.2의 `query-blockstats`에서 `unmap_*` 값은 NVMe DSM의 해제 요청을 세지 않는다. 이력에 남긴 수치는 QMP 원계수다. `abd3682`까지의 모든 가상 시험에서 DSM 해제와 Write Zeroes는 NOT_RUN이다. 이 범위의 0건 판정은 일반 쓰기에만 해당한다. 이전 기록에 추적 결과를 소급하지 않는다.
 
-2026-12-31에 QEMU 11.1.2의 [NVMe 명령 처리](https://github.com/qemu/qemu/blob/v11.1.2/hw/nvme/ctrl.c), [추적 정의](https://github.com/qemu/qemu/blob/v11.1.2/hw/nvme/trace-events), [블록 요청 처리](https://github.com/qemu/qemu/blob/v11.1.2/block/io.c), [추적 안내](https://www.qemu.org/docs/master/devel/tracing.html)를 대조했다. NVMe의 `nvme_dsm_cb`는 `BLOCK_ACCT_UNMAP`을 증가시키지 않고 블록 계층을 호출한다. 기본 드라이브에서 `BDRV_O_UNMAP`이 꺼져 있으면 블록 계층도 파일 변경 없이 반환할 수 있다. 전후 바이트가 같아도 해제 명령 부재를 추론할 수 없다. 이전 `labreport`의 디스크별 값은 그대로 보존하며, 별도 추적이 없으면 새 보고서는 `nvme.status=NOT_RUN`만 표시하고 해제 횟수를 채우지 않는다.
+2026-12-31에 QEMU 11.1.2의 [NVMe 명령 처리](https://github.com/qemu/qemu/blob/v11.1.2/hw/nvme/ctrl.c#L2447-L2527), [추적 정의](https://github.com/qemu/qemu/blob/v11.1.2/hw/nvme/trace-events#L51-L53), [블록 요청 처리](https://github.com/qemu/qemu/blob/v11.1.2/block/io.c#L2969-L2977), [추적 안내](https://www.qemu.org/docs/master/devel/tracing.html)를 대조했다. NVMe의 `nvme_dsm_cb`는 `BLOCK_ACCT_UNMAP`을 증가시키지 않고 블록 계층을 호출한다. 기본 드라이브에서 `BDRV_O_UNMAP`이 꺼져 있으면 블록 계층도 파일 변경 없이 반환할 수 있다. 전후 바이트가 같아도 해제 명령 부재를 추론할 수 없다. 이전 `labreport`의 디스크별 값은 그대로 보존하며, 별도 추적이 없으면 새 보고서는 `nvme.status=NOT_RUN`만 표시하고 해제 횟수를 채우지 않는다.
 
 결과는 시험 폴더에서만 확인한다. 거부 시험은 직렬 중단 표식과 각 디스크의 inode·논리 크기·할당량·수정 시각과 전체 내용의 SHA256을 모두 대조한다. 각 시험의 `*.comparison.json`은 이 순서로 기록한 전후 값이고 `*.writes.json`은 전후의 일반 쓰기·QMP unmap 계수다. 희소 디스크도 논리 크기 전체를 읽으므로 실제 할당량과 읽기 비용은 다르다. [QEMU 모니터](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html)는 자식 프로세스 전용 파이프만 쓴다. 첫 명령을 실행하기 전과 정지 시점에 `query-blockstats`로 각 가상 NVMe의 일반 쓰기·QMP unmap 횟수와 바이트, 실패·잘못된 요청 횟수를 확인한다. 거부 시험에서 어느 항목이나 변하면 실패다. 정상 설치에서는 실제 쓰기가 있어야 한다. 이미 설치를 시작한 디스크를 지우거나 재시도하지 않는다. 실패한 설치물은 정지해 두고 별도 폴더에 새 시험을 준비한다.
 
 ### NVMe 명령 추적의 양성 대조
 
-2026-12-31에 같은 QEMU 11.1.2 실행 파일, q35·TCG·2 vCPU·5 GiB, 동일한 NVMe 드라이브 설정과 서명 부팅을 사용했다. [명령 번호와 속성](https://github.com/qemu/qemu/blob/v11.1.2/include/block/nvme.h), [Linux의 NVMe 인터페이스](https://github.com/torvalds/linux/blob/master/include/uapi/linux/nvme_ioctl.h)와 실제 이벤트를 대조했다. 두 개의 작은 **시험 전용 가상 CD**에는 고정한 EFI 부팅 영역·커널과 시험용 초기 실행 환경을 넣었다. 이 이미지는 설치 매체와 별도로 보관한다. 이 시험은 GitHub CI나 실제 설치기에 들어 있지 않다.
+2026-12-31에 같은 QEMU 11.1.2 실행 파일, q35·TCG·2 vCPU·5 GiB, 동일한 NVMe 드라이브 설정과 서명 부팅을 사용했다. [명령 번호와 속성](https://github.com/qemu/qemu/blob/v11.1.2/include/block/nvme.h), [Linux의 NVMe 인터페이스](https://github.com/torvalds/linux/blob/master/include/uapi/linux/nvme_ioctl.h)와 실제 이벤트를 대조했다. 세 개의 작은 **시험 전용 가상 CD**에는 고정한 EFI 부팅 영역·커널과 시험용 초기 실행 환경을 넣었다. 이 이미지는 설치 매체와 별도로 보관한다. 이 시험은 GitHub CI나 실제 설치기에 들어 있지 않다.
 
 1. 실행마다 새 전용 디렉터리와 별도 32 GiB 희소 파일을 배타적으로 만든다. 새 파일에 무작위 표식을 쓰고 그 값과 결합된 시험용 이미지를 만든다. 기존 파일이나 장치명을 인수로 받지 않는다.
 2. 설치 경로·허가 채널을 사용하지 않는다. 게스트에서 Secure Boot, 전용 초기화 경로, QEMU 제조사·CPU·보드, 단일 NVMe·모델·일련번호·크기·블록 크기와 미사용 범위를 확인한다. 전용 표식과 배타적으로 연 동일 장치를 다시 대조한다. 불일치하면 전송 전에 중단한다.
-3. 첫 가상 CD에서 DSM 두 건을 보낸다. 첫 명령은 해제 속성이 없고 두 번째는 해당 비트가 켜져 있다. 각 명령의 범위 수는 2다. 두 번째 CD는 다른 가상 파일에 Write Zeroes 한 건만 보낸다. 시험용 게스트가 성공으로 기록한 명령, QMP, 추적과 파일 전체를 교차 확인한다.
+3. 첫 가상 CD에서 DSM 두 건을 보낸다. 첫 명령은 해제 속성이 없고 두 번째는 해당 비트가 켜져 있다. 각 명령의 범위 수는 2다. 두 번째 CD는 다른 가상 파일에 Write Zeroes 한 건만 보낸다.
+4. 세 번째 CD는 정지한 동안 첫 구간의 추적과 QMP 8계수를 대조한다. 재개한 뒤 서로 겹치지 않는 위치에 일반 쓰기, Flush, 두 종류의 DSM과 Write Zeroes를 보낸다. 일반 쓰기의 알려진 4,096바이트와 일회성 표식을 직접 읽는다. 세 시험 모두 게스트가 성공으로 기록한 명령, QMP, 추적과 파일 전체를 교차 확인한다.
 
 |별도 실험|게스트와 추적|QMP 원계수 8개|파일 정보와 내용|
 |---|---|---|---|
 |DSM|명령 2건 중 `attr 0x1`은 해제 아님. `attr 0x4` 1건과 해제 범위 2개 확인|모두 0|전후 정보와 전체 SHA256 동일|
 |Write Zeroes|명령 0x08 1건과 `pci_nvme_write`의 `NVME_NVM_CMD_WRITE_ZEROES` 1건 일치|모두 0|전체 SHA256 동일. 할당량과 수정 시각 변경|
+|정지·재개 뒤 혼합 요청|일반 쓰기 1건, Flush 1건, DSM 2건 중 해제 1건·범위 2개, Write Zeroes 1건|일반 쓰기 1건·4,096바이트, 나머지 계수 0|전체 SHA256 변경. 일반 쓰기 내용과 표식 일치|
+
+세 양성 대조를 모두 무변경 시험에서 거부했다. 각 추적 원문을 매 바이트 위치에서 잘라 만든 1,909개·1,808개·2,450개도 모두 거부했다. 세 번째 시험은 설치와 같은 정지·재개 경계를 확인한다. 이 결과는 앞서 완료한 Ubuntu 설치의 명령 추적에는 적용하지 않는다.
 
 `pci_nvme_io_cmd`의 0x09 명령 수와 `pci_nvme_dsm`의 속성 행 수가 일치해야 한다. `attr & 4`가 참인 명령만 해제로 세고, 그 `nr` 총합을 `pci_nvme_dsm_deallocate`의 범위 수와 비교한다. 이 수치는 게스트의 요청이다. 블록 계층에서 실제로 지운 범위를 뜻하지 않는다. 쓰기 명령은 일반 쓰기와 Write Zeroes로 나누고 명령 ID·네임스페이스·종류를 별도 이벤트와 대조한다. 컨트롤러를 식별할 수 없는 범위 행이 있고 여러 장치가 같은 네임스페이스 번호를 쓸 수 있다. 명령 수는 VM 전체로만 집계한다. 각 디스크의 실제 쓰기 통계와 파일 대조는 계속 별개로 기록한다.
 
 ### 새 추적 기록
 
-새 실험은 QEMU 11.1.2의 log 백엔드와 시각 접두사가 없는 표준 오류를 사용한다. 로그는 전용 폴더의 `<시험>.trace`에 배타적으로 연다. QMP는 자식 프로세스와 연결된 파이프에서 [이벤트별 활성 상태](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html#command-trace-event-get-state)를 확인한다. 2026-12-31 확인한 이 판본에서 `query-name` 호출이 실제 로그에 한 줄씩 남는 것을 디스크 없는 정지 상태와 두 양성 대조에서 검증했다.
+새 실험은 QEMU 11.1.2의 log 백엔드와 시각 접두사가 없는 표준 오류를 사용한다. 로그는 전용 폴더의 `<시험>.trace`에 배타적으로 연다. QMP는 자식 프로세스와 연결된 파이프에서 [이벤트별 활성 상태](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html#command-trace-event-get-state)를 확인한다. 2026-12-31에 이 판본의 `query-name` 호출이 실제 로그에 한 줄씩 남는 것을 디스크 없는 정지 상태와 양성 대조에서 검증했다.
+
+필수 이벤트는 `qmp_enter_query_name`, `qmp_enter_cont`, `qmp_enter_quit`, `pci_nvme_identify_ctrl`, `pci_nvme_io_cmd`, `pci_nvme_write`, `pci_nvme_dsm`, `pci_nvme_dsm_deallocate`다. 이 바이너리에는 독립적인 `pci_nvme_write_zeroes` 이벤트가 없다. 실제 QEMU의 장치 없는 정지 상태에서 각각 하나씩 제외한 8개 경우 모두 첫 실행 전에 `TRACE_DISABLED`로 거부했다. 모두 켠 상태에서도 첫 실행 전 종료한 자료는 유효한 추적이 아니다.
 
 - 첫 가상 CPU 실행 전, 설치 허가 직전의 정지 시점, 마지막 통계 수집 시점에 버전·이벤트 8개와 실제 로그 경계를 검사한다. 설치 허가 전 구간에서 일반 쓰기, Write Zeroes 또는 해제 명령이 하나라도 관측되면 허가를 보내지 않는다.
 - 종료 후 시작·재개·마지막 표식과 종료 호출의 순서, 가상 컨트롤러 식별과 읽기 이벤트, 쓰기와 해제 명령의 대응을 다시 검사한다. 거부 시험에서는 쓰기·Write Zeroes·해제 명령이 하나라도 있으면 실패한다. 정상 설치에서는 일반 쓰기 명령 수가 QMP 일반 쓰기 횟수와 같아야 한다.
@@ -159,6 +165,7 @@ python3 -B -m bmkit.labreport --prepared "$BM_OUT" --node node02 \
 1. 확인한 가상 매체와 영수증의 독립 사본을 새 전용 폴더에 두고 같은 매체 해시로 `lab.run`의 정상 설치를 시작한다. `wait_for_shutdown` 호출에만 시험용 콜백을 넣는다. 허가 성공을 확인한 뒤 가상 NVMe의 QMP `wr_bytes`가 처음 64 MiB를 넘을 때 게스트를 정지한다.
 2. 정지 시 직렬 기록에 `BM_GRANT_CONSUMED`가 한 번 있고 `BM_LATE_START`는 없어야 한다. QEMU 종료 후 계수와 디스크 전체 비교 기록을 남긴다. 미완료 설치가 `BOOT`로 거부되고 같은 폴더에서 설치를 시작할 수 없는지 확인한다.
 3. 중단 직후 디스크를 별도로 복제해 전체 SHA256을 대조한다. 허가 소비 표식, 원래 미완료 가상 디스크와 펌웨어 변수를 그대로 둔다. 같은 ISO로 `lab.qemu`의 `reuse` 부팅 순서를 적용한다. 호스트 응답과 통계는 `lab.serve`와 `Monitor`를 사용한다. 새 디스크나 새 허가를 제공하지 않는다.
-4. 최초 CPU 실행 전부터 자동 정지까지 일반 쓰기·QMP unmap 관련 계수 8개가 모두 0이어야 한다. `DISK_USED`와 설치 오류 표식, 추가 허가 없음, 저널 복구 표식 없음, 전후 전체 SHA256과 파일 정보 일치를 함께 요구한다. 실패했어도 디스크를 정리하거나 재설치하지 않는다.
+4. 최초 CPU 실행 전부터 자동 정지까지 일반 쓰기·QMP unmap 관련 계수 8개가 모두 0이어야 한다. `DISK_USED`와 설치 오류 표식, 추가 허가 없음, 저널 복구 표식 없음, 전후 전체 SHA256과 파일 정보 일치를 함께 요구한다.
+5. 새 재부팅 시험에서는 `reuse`와 같은 추적 인수, 시작과 종료의 이벤트 상태 확인, 정상 종료 및 원문 대조를 적용한다. VM 전체에서 일반 쓰기·해제·Write Zeroes가 있거나 추적이 완전하지 않으면 무변경 판정을 내리지 않는다. 이전 자료를 다시 측정할 때는 중단 직후 보관한 가상 파일, 사용 표식, 펌웨어 변수, 매체와 영수증을 모두 **별도 사본**으로 준비한다. 기존 자료와 새 재부팅을 따로 집계한다. 실패했어도 디스크를 정리하거나 재설치하지 않는다.
 
 2026-12-31에 [Canonical 설치 설정](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html), [Ubuntu Secure Boot](https://documentation.ubuntu.com/security/security-features/platform-protections/secure-boot/), [QEMU 실행 옵션](https://www.qemu.org/docs/master/system/invocation.html)과 원본의 ubuntu-desktop-bootstrap 24.04.5.1 구현을 대조했다. 실제 장비의 펌웨어, NVMe 일련번호와 배선은 별도 확인 대상이다.

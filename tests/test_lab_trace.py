@@ -16,6 +16,7 @@ ID = b"pci_nvme_identify_ctrl identify controller\n"
 READ = b"pci_nvme_io_cmd cid 0 nsid 0x1 sqid 1 opc 0x2 opname 'NVME_NVM_CMD_READ'\n"
 START = CHECK + CONT + ID + READ
 END = CHECK + b"qmp_enter_quit {}\n"
+FLUSH = b"pci_nvme_io_cmd cid 7 nsid 0x1 sqid 2 opc 0x0 opname 'NVME_NVM_CMD_FLUSH'\n"
 DSM = b"pci_nvme_io_cmd cid 1 nsid 0x1 sqid 1 opc 0x9 opname 'NVME_NVM_CMD_DSM'\n"
 NO_AD = b"pci_nvme_dsm nr 2 attr 0x1\n"
 AD = b"pci_nvme_dsm nr 2 attr 0x4\n"
@@ -217,6 +218,26 @@ class Evidence(unittest.TestCase):
             with self.assertRaises(Invalid):
                 nvme.finish(self.folder, "missing", self.digest)
             self.assertFalse(self.seal.exists())
+
+    def test_mixed_requests_after_resume_match_only_ordinary_qmp_writes(self):
+        # 첫 구간은 읽기만 했고 재개 뒤의 Flush, DSM, Write Zeroes는 서로 다른 요청이다.
+        body = WRITE + FLUSH + DSM + NO_AD + DSM + AD + FIRST + SECOND + ZERO
+        trace = self.folder / "install.trace"
+        trace.write_bytes(START + CHECK + CONT + body + END)
+        for suffix in ("log", "comparison.json", "before-grant.json"):
+            (self.folder / ("install." + suffix)).write_bytes(b"synthetic")
+        stats = self.folder / "install.writes.json"
+        for bad in (0, 2, 3):
+            stats.write_text(json.dumps([{}, {"target": {"wr_operations": bad}}]))
+            with self.subTest(bad=bad), self.assertRaisesRegex(Invalid, "TRACE_WRITES"):
+                nvme.finish(self.folder, "install", self.digest)
+        stats.write_text(json.dumps([{}, {"target": {"wr_operations": 1}}]))
+        expected = {"scope": "vm", "status": "PASS", "read": 1, "write": 1, "flush": 1,
+                    "write_zeroes": 1, "dsm": 2, "deallocate": 1, "ranges": 2}
+        self.assertEqual(nvme.finish(self.folder, "install", self.digest), expected)
+        self.assertEqual(nvme.review(self.folder, "install", self.digest), expected)
+        with self.assertRaisesRegex(Invalid, "NVME_ACTIVITY"):
+            nvme.quiet(expected)
 
     def test_requests_are_never_accepted_on_denials(self):
         for data in (WRITE, ZERO, DSM + AD + FIRST + SECOND):
