@@ -191,3 +191,31 @@ class Media(unittest.TestCase):
         self.assertEqual(text.splitlines()[-1], "exit /b %errorlevel%")
         for forbidden in ("--install", "--mount", "diskpart", "format ", "powershell", "sudo"):
             self.assertNotIn(forbidden, text.lower())
+
+    def test_both_boot_entries_limit_casper_to_one_verified_read_only_cd(self):
+        self.assertEqual(self.make.BOOT.get("casper/initrd"),
+                         "26edba6a03a2424ddcb1a7a971acf137933a7fade74cf961594931976024550d")
+        lines = [line.split() for line in self.make.GRUB.splitlines()
+                 if line.strip().startswith("linux ")]
+        self.assertEqual(len(lines), 2)
+        for args in lines:
+            for value in ("live-media=/dev/sr0", "LIVEMEDIA_TIMEOUT=60", "nopersistent", "noresume"):
+                self.assertEqual(args.count(value), 1)
+                self.assertLess(args.index(value), args.index("---"))
+            self.guard.live_source(args, "/dev/sr0 iso9660 ro,noatime")
+            for bad in ("/dev/sr1 iso9660 ro", "/dev/nvme0n1p2 ext4 ro",
+                        "/dev/sr0 iso9660 rw", "/dev/sr0 ext4 ro", ""):
+                with self.assertRaises(ValueError):
+                    self.guard.live_source(args, bad)
+
+    def test_casper_timeout_override_or_persistence_cannot_acquire_permission(self):
+        argv = "live-media=/dev/sr0 LIVEMEDIA_TIMEOUT=60 nopersistent noresume ---".split()
+        self.guard.live_source(argv, "/dev/sr0 iso9660 ro,relatime")
+        for missing in argv[:4]:
+            with self.assertRaises(ValueError):
+                self.guard.live_source([word for word in argv if word != missing],
+                                       "/dev/sr0 iso9660 ro")
+        for extra in ("live-media=/dev/sr0", "live-media=/dev/sr1", "LIVEMEDIA_TIMEOUT=0",
+                      "persistent", "resume=/dev/test", "todisk=/dev/test", "url=example.iso"):
+            with self.subTest(argument=extra), self.assertRaises(ValueError):
+                self.guard.live_source(argv + [extra], "/dev/sr0 iso9660 ro")

@@ -17,11 +17,11 @@ from .validation import ROOT, require
 GRUB = """set timeout=0
 set default=0
 menuentry 'BM lab - single use' {
-    linux /casper/vmlinuz autoinstall subiquity.autoinstallpath=/cdrom/autoinstall.yaml console=tty0 console=ttyS0,115200n8 systemd.unit=multi-user.target noprompt --- console=tty0 console=ttyS0,115200n8
+    linux /casper/vmlinuz autoinstall subiquity.autoinstallpath=/cdrom/autoinstall.yaml live-media=/dev/sr0 LIVEMEDIA_TIMEOUT=60 nopersistent noresume console=tty0 console=ttyS0,115200n8 systemd.unit=multi-user.target noprompt --- console=tty0 console=ttyS0,115200n8
     initrd /casper/initrd
 }
 menuentry 'BM lab - read only stop' {
-    linux /casper/vmlinuz autoinstall subiquity.autoinstallpath=/cdrom/autoinstall.yaml bm.readonly=1 console=ttyS0,115200n8 systemd.unit=multi-user.target noprompt ---
+    linux /casper/vmlinuz autoinstall subiquity.autoinstallpath=/cdrom/autoinstall.yaml live-media=/dev/sr0 LIVEMEDIA_TIMEOUT=60 nopersistent noresume bm.readonly=1 console=ttyS0,115200n8 systemd.unit=multi-user.target noprompt ---
     initrd /casper/initrd
 }
 """
@@ -29,6 +29,7 @@ menuentry 'BM lab - read only stop' {
 SOURCES_SHA256 = "3d3e0d097b51c21aeb8d3330de0220e33d29e694dd56c0de5797b8bbc6cb1ec9"
 BOOT = {
     "casper/install-sources.yaml": SOURCES_SHA256,
+    "casper/initrd": "26edba6a03a2424ddcb1a7a971acf137933a7fade74cf961594931976024550d",
     "EFI/boot/bootx64.efi": "6fe6e1bcbe6cf6baec8e056d40361ca1aa715cc04ddcc2855351de060b84350b",
     "EFI/boot/grubx64.efi": "52b8b3503d3efabfac8793f07e1db5d22c51d90ebb5b6319962fab5d02f49956",
     "casper/vmlinuz": "d5d71ed32239eaa9bcb0528227a7adb62688250ce9f163b3e04e9675ddf86cff",

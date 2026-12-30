@@ -67,6 +67,14 @@ python3 -B -m bmkit.labcheck --prepared "$BM_OUT" --node node02 \
 5. 한 번만 연결되는 가상 직렬 채널로 일치 결과와 매니페스트 해시를 전달한다. 호스트는 입력 영수증·공통 계획·ISO의 실제 바이트를 다시 대조한다. 소비 기록을 배타적으로 만든 뒤 파일과 디렉터리를 동기화하고 응답한다. 응답이 유실돼도 기존 허가는 소비된 상태다.
 6. 실제 udev 전체 일련번호와 정확하게 일치하는 GPT·ESP·ext4 설정을 라이브 메모리에 교체한다. Subiquity가 설정을 다시 읽는다. 설치 후반에 삭제 금지 조건으로 로컬 패키지를 설치하고 SSH 구성과 SFTP를 먼저 검사한다. 새 계정과 키는 이 폐기용 시험에서만 생성한다. 기존 SSH 서버와 설치 경로가 있으면 인계를 중단한다.
 
+## 설치기 실행 전의 디스크 보호
+
+2026-12-31에 설치를 중간에 정지한 별도 가상 디스크를 재부팅했다. 이전 메뉴에서는 Subiquity의 첫 명령보다 앞서 라이브 부팅 중 ext4 저널 복구가 일어났다. [커널의 ext4 문서](https://docs.kernel.org/admin-guide/ext4.html)는 읽기 전용 마운트에서도 저널을 재생할 수 있다고 설명한다. 설치기의 저장장치 검증만으로는 이 쓰기를 막을 수 없다.
+
+- [Ubuntu casper](https://manpages.ubuntu.com/manpages/noble/man7/casper.7.html)는 지정 매체가 준비되지 않으면 다른 장치도 탐색한다. 이 ISO의 `/casper/initrd` 안에 있는 `scripts/casper`를 대조했다. `find_livefs`를 0부터 59까지 실행하며 지정 매체 확인 뒤 `LIVEMEDIA_TIMEOUT`보다 작은 회차는 다른 장치를 탐색하지 않는다.
+- 두 메뉴 모두 `live-media=/dev/sr0 LIVEMEDIA_TIMEOUT=60 nopersistent noresume`을 사용한다. 대문자 변수는 [커널이 init에 넘기는 환경 변수](https://docs.kernel.org/admin-guide/kernel-parameters.html)다. 이 동작은 확인한 initrd에만 적용한다. 다른 판본은 부팅 코드와 재시도 조건을 다시 확인한다.
+- 서명된 ISO에서 확인한 initrd의 SHA256을 빌드 결과와 대조한다. 실행 전에 ISO에서 메뉴를 추출해 현재의 전체 메뉴와 매니페스트 양쪽에 맞는지 확인한다. 이전 메뉴의 이미지가 있으면 보존하고 새 폴더에서 다시 만든다. 라이브 환경에서도 고정 인수와 읽기 전용 ISO 9660 마운트를 실제 장치명과 대조한다.
+
 ## 실패와 재개
 
 같은 명령에서 `--case`만 바꿔 각 시험을 실행한다. 정상 시험 폴더를 재사용하지 않는다.

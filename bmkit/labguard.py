@@ -141,6 +141,22 @@ def serial(message):
         print("BM_" + message, file=out, flush=True)
 
 
+def live_source(args, mount):
+    # 고정한 casper는 0~59회차에 부팅 매체를 찾는다. 다른 디스크로의 탐색 전환을 막는다.
+    required = ("live-media=/dev/sr0", "LIVEMEDIA_TIMEOUT=60", "nopersistent", "noresume")
+    check(args.count("---") == 1 and "--" not in args, "MEDIA_ARGS")
+    for argument in required:
+        key = argument.partition("=")[0]
+        check([word for word in args if word.partition("=")[0] == key] == [argument]
+              and args.index(argument) < args.index("---"), "MEDIA_ARGS")
+    check(not any(word.partition("=")[0] in (
+        "persistent", "resume", "todisk", "url", "iso-url", "netboot", "live-media-path",
+        "debian-installer/driver-update") for word in args), "MEDIA_ARGS")
+    fields = mount.split()
+    check(len(fields) == 3 and fields[:2] == ["/dev/sr0", "iso9660"]
+          and "ro" in fields[2].split(",") and "rw" not in fields[2].split(","), "MEDIA_MOUNT")
+
+
 def early():
     # 설치기 밖에서는 어떤 장치도 열지 않는다. 가상 직렬 포트와 읽기 전용 ISO가 모두 필요하다.
     port = Path("/dev/virtio-ports/org.bmkit.lab")
@@ -148,6 +164,7 @@ def early():
     check("bm.readonly=1" not in args, "READ_ONLY")
     check(port.is_char_device() and "autoinstall" in args and
           "subiquity.autoinstallpath=/cdrom/autoinstall.yaml" in args, "NO_GRANT")
+    live_source(args, command("findmnt", "-n", "-o", "SOURCE,FSTYPE,OPTIONS", "-M", "/cdrom"))
     cd = Path("/cdrom")
     live = Path("/autoinstall.yaml")
     raw = (cd / "bm/manifest.json").read_bytes()

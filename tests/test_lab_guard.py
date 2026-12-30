@@ -354,7 +354,11 @@ class Launch(unittest.TestCase):
     def test_preflight_must_compare_receipt_to_iso_manifest_and_efi(self):
         from unittest.mock import patch
         import json
-        manifest = {"hardware": self.target, "plan": "a"*64, "files": {"test": "b"*64}}
+        from bmkit.prepare import GRUB
+        boot = "boot/grub/grub.cfg"
+        actual = GRUB.encode()
+        manifest = {"hardware": self.target, "plan": "a"*64,
+                    "files": {boot: hashlib.sha256(actual).hexdigest()}}
         body = json.dumps(manifest, sort_keys=True).encode()
         receipt = {"hardware": self.target, "plan": manifest["plan"],
                    "manifest": hashlib.sha256(body).hexdigest(),
@@ -363,11 +367,23 @@ class Launch(unittest.TestCase):
         def extract(*args):
             self.assertEqual(args[-2], "/bm/manifest.json")
             args[-1].write_bytes(body)
+            if "/" + boot in args:
+                args[args.index("/" + boot)+1].write_bytes(actual)
 
         with tempfile.TemporaryDirectory() as tmp, patch("bmkit.lab.xorriso", side_effect=extract), \
              patch("bmkit.lab.efi", return_value=receipt["efi"]) as partition:
             root = Path(tmp).resolve()
             self.lab.confirm_metadata(root, receipt)
+            actual = b"stale boot menu"
+            with self.assertRaises(ValueError):
+                self.lab.confirm_metadata(root, receipt)
+            actual = GRUB.encode()
+            good = body
+            manifest["files"][boot] = "0"*64
+            body = json.dumps(manifest, sort_keys=True).encode()
+            with self.assertRaises(ValueError):
+                self.lab.confirm_metadata(root, receipt | {"manifest": hashlib.sha256(body).hexdigest()})
+            body = good
             for changes in ({"efi": "c"*64}, {"manifest": "c"*64}, {"plan": "c"*64},
                             {"hardware": self.target | {"blank": False}}):
                 with self.assertRaises(ValueError):

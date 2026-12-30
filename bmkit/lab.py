@@ -20,7 +20,7 @@ from .monitor import Monitor, compare, wait_for_shutdown
 from .validation import Invalid, load, require
 from .supply import check_blob, external_root
 from .plan import plans
-from .prepare import efi, xorriso
+from .prepare import GRUB, efi, xorriso
 
 
 def new_disk(base, target):
@@ -102,9 +102,15 @@ def confirm_metadata(root, record):
     require(record["efi"] == expected and efi(image) == expected, "EFI_CHANGED")
     with tempfile.TemporaryDirectory() as tmp:
         file = Path(tmp) / "manifest.json"
-        xorriso(image, "-osirrox", "on", "-extract", "/bm/manifest.json", file)
+        menu = Path(tmp) / "grub.cfg"
+        xorriso(image, "-osirrox", "on", "-extract", "/boot/grub/grub.cfg", menu,
+                "-extract", "/bm/manifest.json", file)
+        require(menu.read_bytes() == GRUB.encode("ascii"), "BOOT_POLICY")
         require(labguard.checksum(file) == record["manifest"], "MANIFEST")
         manifest = load(file, outside=True)
+        require(isinstance(manifest, dict) and isinstance(manifest.get("files"), dict)
+                and manifest["files"].get("boot/grub/grub.cfg") == labguard.checksum(menu),
+                "BOOT_POLICY")
     require(manifest["hardware"] == record["hardware"] and manifest["plan"] == record["plan"],
             "MANIFEST")
     return manifest
