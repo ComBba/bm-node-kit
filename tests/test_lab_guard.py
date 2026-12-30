@@ -292,6 +292,74 @@ class Launch(unittest.TestCase):
                 self.lab.provision(root, root, self.target, "install")
             self.assertEqual(old.read_bytes(), b"keep")
 
+    def test_space_floor_depends_on_mandatory_mac_clone_and_not_new_installs(self):
+        from unittest.mock import patch
+        gib = 1024**3
+        for platform, replica, needed in (("darwin", False, 16), ("linux", False, 16),
+                                          ("darwin", True, 8), ("linux", True, 16)):
+            with self.subTest(platform=platform, replica=replica), \
+                 patch.object(self.lab.sys, "platform", platform), \
+                 patch.object(self.lab.shutil, "disk_usage") as usage:
+                usage.return_value.free = gib * needed - 1
+                with self.assertRaisesRegex(ValueError, "SPACE"):
+                    self.lab.check_space(Path("."), replica=replica)
+                usage.return_value.free += 1
+                self.lab.check_space(Path("."), replica=replica)
+
+    def test_mac_clone_refuses_unsupported_filesystem_and_never_falls_back_to_cp(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            original = root / "verified.raw"
+            original.write_bytes(b"verified data")
+            dest = root / "copy.raw"
+            with patch.object(self.lab.sys, "platform", "darwin"), \
+                 patch("ctypes.CDLL") as library, patch.object(self.lab.subprocess, "run") as cp:
+                library.return_value.fclonefileat.return_value = -1
+                with self.assertRaisesRegex(ValueError, "CLONE"):
+                    self.lab.copy_disk(original, dest)
+                cp.assert_not_called()
+                self.assertFalse(dest.exists())
+                self.assertEqual(original.read_bytes(), b"verified data")
+
+    def test_linux_sparse_fallback_budget_and_existing_file_are_checked_before_copy(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            original = root / "original.raw"
+            original.write_bytes(b"original" * 1024)
+            dest = root / "copy.raw"
+            with patch.object(self.lab.sys, "platform", "linux"), \
+                 patch.object(self.lab.shutil, "disk_usage") as usage, \
+                 patch.object(self.lab.subprocess, "run") as cp:
+                usage.return_value.free = 16 * 1024**3 + original.stat().st_blocks * 512 - 1
+                with self.assertRaisesRegex(ValueError, "SPACE"):
+                    self.lab.copy_disk(original, dest)
+                cp.assert_not_called()
+                usage.return_value.free += 1
+                dest.write_bytes(b"keep")
+                with self.assertRaisesRegex(ValueError, "COPY"):
+                    self.lab.copy_disk(original, dest)
+                cp.assert_not_called()
+                self.assertEqual(dest.read_bytes(), b"keep")
+
+    def test_copy_reserves_space_on_both_sides_of_the_operation(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            original = root / "verified.raw"
+            dest = root / "copy.raw"
+            original.write_bytes(b"original")
+            with patch.object(self.lab, "check_space", side_effect=ValueError("SPACE")):
+                with self.assertRaisesRegex(ValueError, "SPACE"):
+                    self.lab.copy_disk(original, dest)
+                self.assertFalse(dest.exists())
+            with patch.object(self.lab, "check_space", side_effect=[None, ValueError("SPACE")]):
+                with self.assertRaisesRegex(ValueError, "SPACE"):
+                    self.lab.copy_disk(original, dest)
+                self.assertEqual(dest.read_bytes(), b"original")
+                self.assertFalse(dest.samefile(original))
+
     def test_reuse_requires_closed_verified_install_and_independent_byte_copy(self):
         import json
         with tempfile.TemporaryDirectory() as tmp:
@@ -340,7 +408,9 @@ class Launch(unittest.TestCase):
                     self.lab.copy_installed(root, destination, digest)
                 self.assertFalse((destination / "blank.raw").exists())
             metadata.write_text(json.dumps([before, snapshot]))
-            self.lab.copy_installed(root, destination, digest)
+            from unittest.mock import patch
+            with patch.object(self.lab, "check_space"):
+                self.lab.copy_installed(root, destination, digest)
             copied = destination / "blank.raw"
             self.assertNotEqual(copied.stat().st_ino, original.stat().st_ino)
             self.assertEqual(copied.read_bytes(), original.read_bytes())

@@ -264,6 +264,40 @@ def installation_change(before, after):
     require(old[:2] == new[:2] and old[2] == 0 < new[2] and old[-1] != new[-1], "POST_INSTALL")
 
 
+def check_space(root, *, replica=False, extra=0):
+    # 기존 설치본의 macOS 복제는 아래의 원자적 복제만 쓴다. 새 설치와 일반 복사는 여유를 더 둔다.
+    reserve = 8 if replica and sys.platform == "darwin" else 16
+    require(shutil.disk_usage(root).free >= reserve * 1024**3 + extra, "SPACE")
+
+
+def copy_disk(source, disk):
+    info = source.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not disk.exists()
+            and not disk.is_symlink(), "COPY")
+    extra = 0 if sys.platform == "darwin" else info.st_blocks * 512
+    check_space(disk.parent, replica=True, extra=extra)
+    if sys.platform == "darwin":
+        import ctypes
+
+        clone = getattr(ctypes.CDLL(None), "fclonefileat", None)
+        require(clone is not None, "CLONE")
+        clone.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        clone.restype = ctypes.c_int
+        # cp -c는 복제 불가 시 실제 복사로 전환되므로 사용하지 않는다.
+        with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as src:
+            opened = os.fstat(src.fileno())
+            require(os.path.samestat(info, opened) and opened.st_nlink == 1, "COPY")
+            directory = os.open(disk.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                require(clone(src.fileno(), directory, os.fsencode(disk.name), 0) == 0, "CLONE")
+            finally:
+                os.close(directory)
+    else:
+        subprocess.run(["cp", "--reflink=auto", "--sparse=always", "-n", source, disk],
+                       capture_output=True, check=True, timeout=1200)
+    check_space(disk.parent, replica=True)
+
+
 def copy_installed(root, destination, digest):
     # 종료 후 기록과 다시 맞춘 설치본의 별도 사본만 쓴다. 허가용 created 표식은 만들지 않는다.
     folder = root / "run-install"
@@ -282,8 +316,7 @@ def copy_installed(root, destination, digest):
     empty, recorded = load(folder / "install.comparison.json", outside=True)
     installation_change(empty, recorded)
     require(snapshot(folder) == recorded, "POST_INSTALL")
-    options = ["-c", "-n"] if sys.platform == "darwin" else ["--reflink=auto", "--sparse=always", "-n"]
-    subprocess.run(["cp", *options, source, disk], capture_output=True, check=True, timeout=1200)
+    copy_disk(source, disk)
     require(not source.samefile(disk) and snapshot(destination)["blank.raw"][-1]
             == recorded["blank.raw"][-1], "COPY")
 
@@ -293,7 +326,7 @@ def run(prepared, firmware, node, release, sha256, case):
     record = load(root / "receipt.json", outside=True)
     target = preflight(root, record, node, release, sha256)
     confirm_metadata(root, record)
-    require(shutil.disk_usage(root).free >= 16 * 1024**3, "SPACE")
+    check_space(root, replica=case == "reuse")
     folder = provision(root, external_root(firmware), target, case)
     if case == "reuse":
         copy_installed(root, folder, record["manifest"])
