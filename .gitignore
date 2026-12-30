@@ -8,6 +8,8 @@
 !STATUS.md
 !docs/*.md
 !bmkit/*.py
+!builder/offline.sh
+!locks/noble-r9700-v1.json
 !tests/*.py
 !schema/*.json
 !defaults/*.json

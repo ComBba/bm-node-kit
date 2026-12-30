@@ -54,6 +54,10 @@ python3 -B -m bmkit plan --local "$PRIVATE_INVENTORY"
 |SSH_ONLY|GPU 또는 관리 런타임 복구 우선|2|
 |WAIT|DHCP 또는 인증 대기|2|
 
+## 오프라인 공급물 준비
+
+[공급물 검증과 격리 설치](docs/supply.md)에서 `noble-r9700-v1`의 원본과 서명을 확인하고 저장소 밖에 캐시한다. `bmkit.acquire`는 누락분만 받고 `bmkit.supply`는 선택한 사본의 모든 파일을 검증한다. `bmkit.offline`은 외부망을 차단한 새 amd64 컨테이너에서 설치·실행을 확인한다. 이미지 부팅·장비 승인·계정 연결은 포함하지 않는다.
+
 [조립과 배선](docs/assembly.md) · [마일스톤과 복구](docs/roadmap.md) · [진행 기록](STATUS.md) · [작업 규칙](AGENTS.md)
 
 [공개 전 확인과 CI](docs/publish.md) · 보호 검사 이름은 `bm-node-kit-verify`다.
