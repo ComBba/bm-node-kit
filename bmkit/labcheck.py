@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 
-from .lab import boot_order, confirm_metadata, preflight
+from .lab import boot_order, confirm_metadata, preflight, verify_pregrant
 from .offline import inputs
 from .supply import external_root, release_files
 from .validation import Invalid, load, require
@@ -126,6 +126,7 @@ def connect(prepared, node, release, sha256):
     require(folder.resolve() == folder and folder.is_dir()
             and evidence(folder / "spent", 65) == (record["manifest"] + "\n").encode("ascii"),
             "PROVENANCE")
+    verify_pregrant(folder)
     log = evidence(folder / "install.log", 16*1024**2)
     boot_order(log)
     client_identity(root, manifest)

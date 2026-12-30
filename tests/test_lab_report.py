@@ -40,6 +40,8 @@ class Report(unittest.TestCase):
         (folder/(case+".log")).write_bytes(log)
         (folder/(case+".writes.json")).write_text(json.dumps(counts))
         (folder/(case+".comparison.json")).write_text(json.dumps(changed))
+        if case == "install":
+            (folder/"install.before-grant.json").write_text(json.dumps(self.zero))
         if spent:
             (folder/"spent").write_text(self.digest+"\n")
         return folder
@@ -62,6 +64,18 @@ class Report(unittest.TestCase):
         for bad in (self.prefix, self.installed.replace(b"Secure boot enabled", b""),
                     self.installed.replace(b"BM_LATE_START", b"")):
             (folder/"install.log").write_bytes(bad)
+            with self.assertRaises(Invalid):
+                self.read("install", self.used)
+
+    def test_install_without_clean_pregrant_counters_is_not_verified(self):
+        folder = self.save("install", self.installed, [self.zero, self.written],
+                           [self.empty, self.used], spent=True)
+        proof = folder/"install.before-grant.json"
+        proof.unlink()
+        with self.assertRaises((Invalid, OSError)):
+            self.read("install", self.used)
+        for value in (self.written, {}, {"target": {}}, {"target": True}):
+            proof.write_text(json.dumps(value))
             with self.assertRaises(Invalid):
                 self.read("install", self.used)
 

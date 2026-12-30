@@ -164,7 +164,11 @@ class LabCheck(unittest.TestCase):
         (self.root / "receipt.json").write_text('{"manifest":"' + digest + '"}')
         serial = (b"BM_GRANT_CONSUMED\nBM_LATE_OK\nBM_FIRSTBOOT_PRELOGIN\n"
                   b"BM_HOST_ID SHA256:" + b"a"*43 + b"\nBM_FIRSTBOOT_SSH_OK\n")
-        entries = {"spent": digest.encode() + b"\n", "install.log": serial, "port": b"23456\n"}
+        import json
+        from bmkit.monitor import WRITES
+        entries = {"spent": digest.encode() + b"\n", "install.log": serial, "port": b"23456\n",
+                   "install.before-grant.json": json.dumps(
+                       {"target": dict.fromkeys(WRITES, 0)}).encode()}
 
         def connect():
             return self.check.connect(self.root, "node02", "noble-r9700-v1", "0"*64)
@@ -188,7 +192,8 @@ class LabCheck(unittest.TestCase):
                     path.unlink()
                 other.rename(path)
             for name, malformed in (("spent", digest.encode()), ("port", b" 23456\n"),
-                                    ("port", b"+23456\n"), ("port", b"23456\n\n")):
+                                    ("port", b"+23456\n"), ("port", b"23456\n\n"),
+                                    ("install.before-grant.json", b"{}")):
                 (folder / name).write_bytes(malformed)
                 with self.subTest(name=name, kind=malformed[:1]), self.assertRaises(Invalid):
                     connect()

@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 from .lab import (CASES, DENIALS, boot_order, confirm_metadata, denial, installation_change,
-                  preflight, snapshot)
+                  preflight, snapshot, verify_pregrant)
 from .labcheck import evidence, serial_id
 from .monitor import compare
 from .supply import external_root
@@ -47,6 +47,7 @@ def recorded(root, case, digest, size):
     else:
         require(not marker.is_symlink() and not marker.exists(), "UNEXPECTED_GRANT")
     if case == "install":
+        verify_pregrant(folder)
         installation_change(before, after)
         boot_order(serial)
         serial_id(serial)

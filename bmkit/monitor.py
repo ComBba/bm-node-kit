@@ -28,15 +28,23 @@ def counters(rows, case):
     return result
 
 
-def compare(before, after, case):
+def validate_counters(table, case):
     # 사후 검증에서 읽은 JSON도 실행 중 QMP와 동일한 계수 집합이어야 한다.
     expected = {"target", "other"} if case == "extra" else {"target"}
-    for table in (before, after):
-        require(isinstance(table, dict) and table.keys() == expected, "DEVICES")
-        for row in table.values():
-            require(isinstance(row, dict) and row.keys() == set(WRITES)
-                    and all(type(n) is int and n >= 0 for n in row.values()), "STATS")
-    require(all(not any(stats.values()) for stats in before.values()), "INITIAL_IO")
+    require(isinstance(table, dict) and table.keys() == expected, "DEVICES")
+    for row in table.values():
+        require(isinstance(row, dict) and row.keys() == set(WRITES)
+                and all(type(n) is int and n >= 0 for n in row.values()), "STATS")
+
+
+def idle(table, case):
+    validate_counters(table, case)
+    require(all(not any(stats.values()) for stats in table.values()), "INITIAL_IO")
+
+
+def compare(before, after, case):
+    idle(before, case)
+    validate_counters(after, case)
     if case == "install":
         target = after["target"]
         require(target["wr_operations"] > 0 and target["wr_bytes"] > 0, "NO_IO")

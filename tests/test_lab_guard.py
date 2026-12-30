@@ -94,6 +94,66 @@ class Permit(unittest.TestCase):
         return self.lab.grant(self.base, self.expected, self.manifest,
                               self.message if request is None else request)
 
+    def request_install(self, counters, *, state="paused"):
+        import json
+        import socket
+        from unittest.mock import Mock
+
+        monitor = Mock()
+        monitor.state.return_value = state
+        monitor.snapshot.return_value = counters
+        client, server = socket.socketpair()
+        with client, server:
+            client.settimeout(2)
+            client.sendall(json.dumps(self.message).encode() + b"\n")
+            listener = Mock()
+            listener.accept.return_value = (server, None)
+            result = self.lab.serve(monitor, listener, self.base, self.expected,
+                                    self.manifest, "install", lambda: None)
+            return result, client.recv(128), monitor
+
+    def test_grant_requires_persisted_zero_activity_after_pausing_the_guest(self):
+        import json
+        from unittest.mock import call
+        from bmkit.monitor import WRITES
+        zero = {"target": dict.fromkeys(WRITES, 0)}
+        result, reply, monitor = self.request_install(zero)
+        self.assertTrue(result)
+        self.assertEqual(reply, b"ALLOW " + self.manifest.encode() + b"\n")
+        self.assertEqual(monitor.method_calls,
+                         [call.call("stop"), call.state(), call.snapshot("install"), call.call("cont")])
+        self.assertEqual(json.loads((self.base/"install.before-grant.json").read_bytes()), zero)
+        self.assertTrue((self.base / "spent").is_file())
+
+    def test_pregrant_activity_and_incomplete_counters_block_even_with_an_empty_disk(self):
+        from bmkit.monitor import WRITES
+        zero = dict.fromkeys(WRITES, 0)
+        for bad in [zero | {name: 1} for name in WRITES] + [{}, zero | {"wr_bytes": False}]:
+            with self.subTest(counters=bad):
+                result, reply, monitor = self.request_install({"target": bad})
+                self.assertFalse(result)
+                self.assertEqual(reply, b"DENY\n")
+                monitor.call.assert_called_with("cont")
+                self.assertFalse((self.base/"spent").exists())
+                self.assertEqual(self.disk.stat().st_blocks, 0)
+                (self.base/"install.before-grant.json").unlink(missing_ok=True)
+
+    def test_running_guest_cannot_consume_a_grant(self):
+        from bmkit.monitor import WRITES
+        with self.assertRaisesRegex(ValueError, "NOT_PAUSED"):
+            self.request_install({"target": dict.fromkeys(WRITES, 0)}, state="running")
+        self.assertFalse((self.base/"spent").exists())
+
+    def test_pregrant_record_is_exclusive(self):
+        from bmkit.monitor import WRITES
+        proof = self.base/"install.before-grant.json"
+        proof.write_bytes(b"preserved")
+        result, reply, monitor = self.request_install({"target": dict.fromkeys(WRITES, 0)})
+        self.assertFalse(result)
+        self.assertEqual(reply, b"DENY\n")
+        self.assertEqual(proof.read_bytes(), b"preserved")
+        self.assertFalse((self.base/"spent").exists())
+
     def test_atomically_consume_before_guest_can_write(self):
         self.assertEqual(self.ask(), b"ALLOW " + self.manifest.encode() + b"\n")
         self.assertTrue((self.base / "spent").is_file())
@@ -431,6 +491,11 @@ class Launch(unittest.TestCase):
             counters = dict.fromkeys(WRITES, 0)
             (source / "install.writes.json").write_text(json.dumps([
                 {"target": counters}, {"target": counters | {"wr_bytes": 4096, "wr_operations": 1}}]))
+            metadata.write_text(json.dumps([before, snapshot]))
+            with self.assertRaises((ValueError, OSError)):
+                self.lab.copy_installed(root, destination, digest)
+            self.assertFalse((destination / "blank.raw").exists())
+            (source / "install.before-grant.json").write_text(json.dumps({"target": counters}))
             for invalid in ([{}, snapshot], [before, {"blank.raw": []}]):
                 metadata.write_text(json.dumps(invalid))
                 with self.assertRaises(ValueError):

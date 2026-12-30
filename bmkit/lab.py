@@ -16,7 +16,7 @@ import select
 import time
 
 from . import labguard
-from .monitor import Monitor, compare, wait_for_shutdown
+from .monitor import Monitor, compare, idle, wait_for_shutdown
 from .validation import Invalid, load, require
 from .supply import check_blob, external_root
 from .plan import plans
@@ -209,6 +209,12 @@ def snapshot(folder):
     return result
 
 
+def verify_pregrant(folder):
+    proof = folder / "install.before-grant.json"
+    require(proof.lstat().st_uid == os.getuid(), "PROVENANCE")
+    idle(load(proof, outside=True), "install")
+
+
 def serve(monitor, listener, folder, target, digest, case, confirm):
     listener.settimeout(30)
     conn, _ = listener.accept()
@@ -227,12 +233,28 @@ def serve(monitor, listener, folder, target, digest, case, confirm):
         if case == "missing":
             conn.sendall(b"DENY\n")
             return False
+        # 쓰고 다시 버린 블록은 희소 파일 상태만으로는 알 수 없다.
+        # 허가 소비 전까지의 계수와 재검사 결과를 같은 정지 구간에 묶는다.
+        if case == "install":
+            monitor.call("stop")
+            require(monitor.state() == "paused", "NOT_PAUSED")
         try:
             confirm()
+            if case == "install":
+                counts = monitor.snapshot(case)
+                with (folder / "install.before-grant.json").open("x") as proof:
+                    json.dump(counts, proof)
+                    proof.flush()
+                    os.fsync(proof.fileno())
+                idle(counts, case)
+                verify_pregrant(folder)
             response = grant(folder, target, digest, message)
         except (OSError, ValueError):
             conn.sendall(b"DENY\n")
             return False
+        finally:
+            if case == "install":
+                monitor.call("cont")
         if case == "interrupt":
             monitor.call("stop")
             return False
@@ -311,6 +333,7 @@ def copy_installed(root, destination, digest):
         require(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1, "REUSE")
     require((folder / "spent").read_bytes() == (digest + "\n").encode("ascii"), "PROVENANCE")
     boot_order((folder / "install.log").read_bytes())
+    verify_pregrant(folder)
     initial, final = load(folder / "install.writes.json", outside=True)
     compare(initial, final, "install")
     empty, recorded = load(folder / "install.comparison.json", outside=True)
@@ -356,7 +379,7 @@ def run(prepared, firmware, node, release, sha256, case):
                     monitor = Monitor(child)
                     require(monitor.state() == "prelaunch", "QMP_START")
                     initial = monitor.snapshot(case)
-                    require(all(not any(stats.values()) for stats in initial.values()), "INITIAL_IO")
+                    idle(initial, case)
                     monitor.call("cont")
                     allowed = serve(monitor, listener, folder, target, record["manifest"],
                                     case, confirm)
@@ -381,6 +404,7 @@ def run(prepared, firmware, node, release, sha256, case):
     require(b"Secure boot enabled" in serial, "SECURE_BOOT")
     if case == "install":
         require(allowed, "INSTALL")
+        verify_pregrant(folder)
         installation_change(before, after)
         boot_order(serial)
     else:
