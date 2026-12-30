@@ -1,0 +1,15 @@
+[Unit]
+Description=BM QEMU first boot checks
+After=cloud-final.service ssh.service
+Wants=cloud-final.service
+Requires=ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/bm/firstboot.sh
+StandardOutput=journal+console
+StandardError=journal+console
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

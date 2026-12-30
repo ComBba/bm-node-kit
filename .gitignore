@@ -8,7 +8,11 @@
 !STATUS.md
 !docs/*.md
 !bmkit/*.py
+!PREPARE.cmd
 !builder/offline.sh
+!builder/late.sh
+!builder/firstboot.sh
+!builder/bm-firstboot.service
 !locks/noble-r9700-v1.json
 !tests/*.py
 !schema/*.json

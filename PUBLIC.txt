@@ -1,6 +1,7 @@
 .github/workflows/verify.yml
 .gitignore
 AGENTS.md
+PREPARE.cmd
 PUBLIC.txt
 README.md
 STATUS.md
@@ -9,10 +10,15 @@ bmkit/__main__.py
 bmkit/acquire.py
 bmkit/decision.py
 bmkit/disposable.py
+bmkit/labguard.py
 bmkit/offline.py
 bmkit/plan.py
+bmkit/prepare.py
 bmkit/supply.py
 bmkit/validation.py
+builder/bm-firstboot.service
+builder/firstboot.sh
+builder/late.sh
 builder/offline.sh
 defaults/common.json
 docs/assembly.md
@@ -39,6 +45,8 @@ templates/local.example.json
 tests/test_cache.py
 tests/test_decisions.py
 tests/test_disposable.py
+tests/test_lab_guard.py
+tests/test_media.py
 tests/test_plan.py
 tests/test_publish.py
 tests/test_supply.py

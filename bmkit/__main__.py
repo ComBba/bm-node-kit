@@ -1,6 +1,8 @@
 import argparse
 import hashlib
 import json
+from pathlib import Path
+import subprocess
 import sys
 
 from .decision import simulate
@@ -23,7 +25,20 @@ def execute():
             p.add_argument("--local", required=command == "simulate")
         if command == "simulate":
             p.add_argument("--facts", required=True)
+    build = sub.add_parser("prepare", allow_abbrev=False)
+    build.add_argument("--lab", action="store_true", required=True)
+    build.add_argument("--node", required=True, choices=NODES)
+    build.add_argument("--release", required=True)
+    build.add_argument("--cache", required=True, type=Path)
+    build.add_argument("--fallback", type=Path)
+    build.add_argument("--output", required=True, type=Path)
+    build.add_argument("--cosign", default="cosign")
     args = parser.parse_args()
+    if args.command == "prepare":
+        from .prepare import prepare
+        options = vars(args)
+        del options["command"]
+        return prepare(**options), 0
     local = identities(args.local) if getattr(args, "local", None) is not None else None
     rows = plans(local)
     if args.command == "diff":
@@ -45,6 +60,9 @@ def main():
         value, code = execute()
     except Invalid as exc:
         print(f"입력 거부 [{exc}]", file=sys.stderr)
+        return 2
+    except subprocess.SubprocessError:
+        print("준비 중단 [BUILDER]", file=sys.stderr)
         return 2
     except (OSError, ValueError, RecursionError, RuntimeError, KeyError, TypeError):
         print("입력 거부 [INVALID_FILE]", file=sys.stderr)

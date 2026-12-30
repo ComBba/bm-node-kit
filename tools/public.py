@@ -29,7 +29,8 @@ PRE_LIST = {"ba69048268607eb6345d1c1c706fbde0b56a04da",
             "0c4a95e0f953216f7b5fb5b0333f6f196bca85ad"}
 FIRST_FIXTURE = "ef6cb1d122e10fbf58d9265bbb9415c5c83051d0"
 SUFFIXES = {".json", ".md", ".py", ".yml"}
-SPECIAL = {".gitignore", "PUBLIC.txt", "builder/offline.sh"}
+SPECIAL = {".gitignore", "PUBLIC.txt", "PREPARE.cmd", "builder/offline.sh",
+           "builder/late.sh", "builder/firstboot.sh", "builder/bm-firstboot.service"}
 
 
 def git(*args):
