@@ -1,0 +1,14 @@
+{
+  "node01": {
+    "ssd_serial": "",
+    "usb_serial": "",
+    "asset_id": "",
+    "admin_fingerprint": ""
+  },
+  "node02": {
+    "ssd_serial": "",
+    "usb_serial": "",
+    "asset_id": "",
+    "admin_fingerprint": ""
+  }
+}

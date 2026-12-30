@@ -1,0 +1,12 @@
+{
+  "cpu": "ryzen-9-9900x",
+  "gpu": "r9700",
+  "capacity": 2,
+  "lan_mbps": 5000,
+  "nvme_slot": "M.2_1",
+  "slots": [
+    "PCIEX16(G5)_1",
+    "PCIEX16(G5)_2"
+  ],
+  "function": "archive"
+}

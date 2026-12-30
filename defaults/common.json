@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "architecture": "amd64",
+  "os": "ubuntu-24.04.5.1-desktop",
+  "release": "noble-r9700-v1",
+  "services": [
+    "ssh",
+    "sftp",
+    "codex"
+  ],
+  "timezone": "Asia/Seoul"
+}

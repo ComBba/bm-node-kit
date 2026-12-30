@@ -1,0 +1,4 @@
+{
+  "service": "queue",
+  "exclusive": "coordinator"
+}

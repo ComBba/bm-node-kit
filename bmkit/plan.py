@@ -1,0 +1,80 @@
+"""두 노드 전체의 무결성을 확인한 뒤 공개 필드만 반환한다."""
+
+from .validation import ROOT, read, require
+
+NODES = ("node01", "node02")
+# 부품별 허용 조합. 물리적인 확인이나 설치 승인과 분리한다.
+BOARDS = {
+    "proart-neo": ("ryzen-9-9900x", 2, "M.2_1", 5000,
+                   ["PCIEX16(G5)_1", "PCIEX16(G5)_2"], "archive"),
+    "eagle-ice": ("ryzen-9-7900", 1, "M2A_CPU", 2500, ["PCIEX16"], "queue"),
+}
+ROLE_SLOTS = {"worker": "compute", "queue": "coordinator", "archive": "coordinator"}
+
+
+def _catalog(kind, folder, names):
+    location = ROOT / folder
+    require({p.name for p in location.glob("*.json")} == {n + ".json" for n in names},
+            "CATALOG")
+    return {name: read(kind, location / f"{name}.json") for name in names}
+
+
+def identities(path):
+    local = read("local", path, outside=True)
+    devices, assets = set(), set()
+    for row in local.values():
+        for key in ("ssd_serial", "usb_serial"):
+            device = row[key].upper()
+            require(device not in devices, "DUPLICATE_DEVICE")
+            devices.add(device)
+        asset = row["asset_id"].upper()
+        require(asset not in assets, "DUPLICATE_ASSET")
+        assets.add(asset)
+    return local
+
+
+def plans(local=None):
+    base = _catalog("common", "defaults", ["common"])["common"]
+    require(base["services"] == ["ssh", "sftp", "codex"], "COMPATIBILITY")
+    boards = _catalog("board", "profiles/boards", BOARDS)
+    gpus = _catalog("gpu", "profiles/gpus", ["r9700"])
+    for name, board in boards.items():
+        actual = tuple(board[key] for key in
+                       ("cpu", "capacity", "nvme_slot", "lan_mbps", "slots", "function"))
+        require(actual == BOARDS[name] and board["gpu"] in gpus, "COMPATIBILITY")
+    roles = _catalog("role", "roles", ROLE_SLOTS)
+    for name, role in roles.items():
+        require(role["service"] == name and role["exclusive"] == ROLE_SLOTS[name], "CONFLICT")
+    nodes = _catalog("node", "nodes", NODES)
+    workers, result, functions = set(), [], set()
+    for name, node in nodes.items():
+        require(name == node["name"], "NODE_ID")
+        require(node["board"] in boards and node["gpu"] in gpus, "PROFILE")
+        board, gpu = boards[node["board"]], gpus[node["gpu"]]
+        services = list(base["services"])
+        slots = set()
+        for role in node["roles"]:
+            require(role in roles, "PROFILE")
+            spec = roles[role]
+            require(spec["exclusive"] not in slots, "CONFLICT")
+            slots.add(spec["exclusive"])
+            services.append(spec["service"])
+        require(node["cpu"] == board["cpu"] and node["gpu"] == board["gpu"]
+                and node["gpu_count"] == board["capacity"] == len(node["workers"])
+                and node["release"] == base["release"]
+                and set(node["roles"]) == {"worker", board["function"]}, "COMPATIBILITY")
+        require(not workers.intersection(node["workers"]), "DUPLICATE_WORKER")
+        workers.update(node["workers"])
+        functions.add(board["function"])
+        # 공통 필드와 부품별 출력 이름을 분리한다. 동일 필드는 위에서 일치해야 한다.
+        result.append({
+            **base, **node, "services": services,
+            "nvme_slot": board["nvme_slot"], "lan_mbps": board["lan_mbps"],
+            "slots": board["slots"], "gpu_target": gpu["target"],
+            "gpu_memory_gib": gpu["memory_gib"], "connector": gpu["connector"],
+            "power": "HOLD_DUAL_16PIN" if node["gpu_count"] > 1 else "CHECK_PHYSICAL",
+            "identified": local is not None, "write_allowed": False,
+            "verdict": "STOP", "reasons": ["NO_APPROVAL"],
+        })
+    require(functions == {"queue", "archive"}, "COMPATIBILITY")
+    return result

@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "node02",
+  "board": "eagle-ice",
+  "cpu": "ryzen-9-7900",
+  "gpu": "r9700",
+  "gpu_count": 1,
+  "memory_gib": 64,
+  "memory_modules": 2,
+  "system_disk": "990-evo-plus-2tb",
+  "roles": [
+    "worker",
+    "queue"
+  ],
+  "workers": [
+    "w03"
+  ],
+  "release": "noble-r9700-v1"
+}

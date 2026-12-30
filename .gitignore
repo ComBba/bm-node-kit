@@ -1,0 +1,26 @@
+# 로컬 자료는 이 트리 밖에 둔다. 새 공개 파일은 명시적으로 등록한다.
+*
+!*/
+!.gitignore
+!PUBLIC.txt
+!AGENTS.md
+!README.md
+!STATUS.md
+!docs/*.md
+!bmkit/*.py
+!tests/*.py
+!schema/*.json
+!defaults/*.json
+!profiles/*/*.json
+!roles/*.json
+!nodes/*.json
+!templates/*.example.json
+!tools/*.py
+!.github/workflows/verify.yml
+__pycache__/
+.venv/
+local/
+private/
+cache/
+build/
+dist/

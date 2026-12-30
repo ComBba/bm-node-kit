@@ -1,0 +1,37 @@
+name: BM Node Kit
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: bm-node-kit-verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: 공개 파일과 합성 입력 검사
+        run: |
+          python3 -B tools/public.py
+          python3 -B -m unittest discover -s tests -v
+      - name: 두 계획과 모의 빌드 비교
+        run: |
+          python3 -B -m bmkit plan
+          {
+            echo '## 공통 계획 검증'
+            echo '합성 입력 24건과 경계 시험 통과. 실물 승인은 없음.'
+            echo '### node01 → node02'
+            echo '```json'
+            python3 -B -m bmkit diff
+            echo '```'
+            echo '### 모의 빌드 SHA256'
+            echo '```json'
+            python3 -B -m bmkit mock-build
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
