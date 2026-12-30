@@ -69,6 +69,22 @@ class Supply(unittest.TestCase):
         with self.assertRaises(Invalid):
             select(a, b, verify)
 
+    def test_gpgv_non_utf8_diagnostics_never_relax_exact_fingerprint(self):
+        from unittest.mock import patch
+        from bmkit.supply import signed
+        expected = "A"*40
+        diagnostic = b"[GNUPG:] GOODSIG unrelated \xcc\xff\n"
+        valid = b"[GNUPG:] VALIDSIG " + expected.encode("ascii") + b" 2026-01-01\n"
+        with patch("bmkit.supply.subprocess.run") as run:
+            run.return_value.stdout = diagnostic + valid
+            signed(self.path / "fixture", expected, self.path / "data")
+            self.assertTrue(run.call_args.kwargs["check"])
+            for bad in (b"", valid * 2, b"[GNUPG:] VALIDSIG \n", valid.replace(b"A"*40, b"B"*40),
+                        valid.replace(b"A"*40, b"A"*40 + b"\xff")):
+                run.return_value.stdout = diagnostic + bad
+                with self.assertRaises(Invalid):
+                    signed(self.path / "fixture", expected, self.path / "data")
+
     def test_exact_checksum_entry_no_glob_or_duplicate(self):
         from bmkit.supply import checksum
         digest = "d"*64

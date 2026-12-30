@@ -47,6 +47,14 @@ python3 -B -m bmkit.offline --release noble-r9700-v1 --cache "$BM_CACHE" --deskt
 
 이 절차는 실제 패키지 설치와 실행을 확인한다. 부팅, 확장 속성, systemd 시작, SSH 접속, NIC·GPU 실물은 별도 시험이 필요하다. Desktop 시험은 기존 SSH 클라이언트를 갱신하고 서버를 추가한다. 서버가 이미 있는 컨테이너에서는 시작하지 않는다.
 
+### 검증 범위와 장치 설치의 차이
+
+2026-12-31에 위 고정 ISO의 `/casper/install-sources.yaml`을 직접 읽었다. 해당 파일의 SHA256은 `3d3e0d097b51c21aeb8d3330de0220e33d29e694dd56c0de5797b8bbc6cb1ec9`다. 기본 항목 `ubuntu-desktop-minimal`이 가리키는 `minimal.squashfs`에만 57개 선택 결과를 적용한다. M3 설치기는 `source.id`를 이 값으로 명시한다. `ubuntu-desktop` 전체 설치본이나 다른 ISO에는 결과를 재사용하지 않는다.
+
+컨테이너에서 확인한 기본 파일 시스템에는 설치 과정의 언어 계층과 커널 선택이 빠져 있다. M3는 실제 Subiquity 설치 후 부팅한 환경에서 커널, 언어 지원, 기존 패키지 보존, SSH·SFTP, Codex, 서비스 활성화와 재부팅을 따로 검증한다. [Subiquity의 source 및 early-commands](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html)와 설치 이미지 내부의 항목을 함께 대조한다.
+
+Docker는 실행마다 임의의 식별 라벨을 발급한다. 정상 종료, 시간 초과, 예외 뒤에는 해당 라벨로 찾은 단일 리소스만 정리한다. 생성할 때 받은 전체 ID와 맞지 않거나 조회 결과가 모호하면 삭제하지 않고 중단한다. Docker 데몬에 접근할 수 없는 경우에는 정리 성공을 가정하지 않는다. 다른 컨테이너와 기반 이미지를 일괄 정리하지 않는다.
+
 ## 장애 재현
 
 1. 저장소 밖의 다른 빈 디렉터리에 같은 판본을 확보하고 두 경로에 각각 `supply`를 실행한다. 별도 디렉터리에 만든 폐기용 사본만 변경한다. 하드링크·심볼릭링크는 허용하지 않는다.

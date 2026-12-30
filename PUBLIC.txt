@@ -8,6 +8,7 @@ bmkit/__init__.py
 bmkit/__main__.py
 bmkit/acquire.py
 bmkit/decision.py
+bmkit/disposable.py
 bmkit/offline.py
 bmkit/plan.py
 bmkit/supply.py
@@ -37,6 +38,7 @@ schema/role.json
 templates/local.example.json
 tests/test_cache.py
 tests/test_decisions.py
+tests/test_disposable.py
 tests/test_plan.py
 tests/test_publish.py
 tests/test_supply.py

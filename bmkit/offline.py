@@ -2,13 +2,12 @@
 
 from contextlib import contextmanager
 from pathlib import Path
-import re
-import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 
+from .disposable import LABEL, imported, reservation
 from .supply import CODEX, ISO, NODE, ROOT, check_blob, release_spec, select, verify
 from .validation import require
 
@@ -61,6 +60,19 @@ def container(folder, image):
             "--mount", f"type=bind,source={folder},target=/cache,readonly", image]
 
 
+def run_isolated(folder, image, arguments, *, stdout=None, timeout=1200):
+    with reservation("container") as owner, tempfile.TemporaryDirectory() as tmp:
+        command = container(folder, image)
+        cidfile = Path(tmp) / "cid"
+        command[-1:-1] = ["--name", "bmkit-" + owner.identity, "--label",
+                          LABEL + owner.identity, "--cidfile", cidfile]
+        try:
+            subprocess.run(command + arguments, check=True, timeout=timeout, stdout=stdout)
+        finally:
+            if cidfile.is_file():
+                owner.identifier = cidfile.read_text().strip()
+
+
 MINIMAL = [2238521344, "bfd64f8fa8ba45b7b5435940a1aaaccc493b04626e487dd41b390f9a9e3850fd"]
 UNPACK = """
 set -euo pipefail
@@ -96,19 +108,10 @@ def test_image(source, pins, base, folder, desktop):
     (folder / "tools.sha256").write_text("".join(manifest))
     # 추출이 완전히 끝나기 전에는 Docker로 가져오지 않는다.
     with tempfile.TemporaryFile(dir=folder.parent) as archive:
-        subprocess.run(container(folder, base) + ["bash", "-ec", UNPACK],
-                       stdout=archive, check=True, timeout=1200)
+        run_isolated(folder, base, ["bash", "-ec", UNPACK], stdout=archive)
         archive.seek(0)
-        label = "LABEL bmkit.disposable=" + secrets.token_hex(16)
-        image = subprocess.check_output(["docker", "import", "--platform", "linux/amd64",
-                                         "--change", label, "-"], stdin=archive, timeout=1200)
-    require(re.fullmatch(rb"sha256:[a-f0-9]{64}", image.strip()), "IMPORT")
-    created = image.strip().decode()
-    try:
-        yield created
-    finally:
-        subprocess.run(["docker", "image", "rm", created], check=True,
-                       capture_output=True, timeout=300)
+        with imported(archive) as created:
+            yield created
 
 
 def smoke(cache, fallback, release, cosign, desktop=False):
@@ -122,8 +125,7 @@ def smoke(cache, fallback, release, cosign, desktop=False):
         shutil.copyfile(ROOT / "builder" / "offline.sh", payload / "offline.sh")
         with test_image(source, pins, base, root / "desktop", desktop) as image:
             mode = "desktop" if desktop else "base"
-            subprocess.run(container(payload, image) + ["bash", "/cache/offline.sh", mode],
-                           check=True, timeout=1200)
+            run_isolated(payload, image, ["bash", "/cache/offline.sh", mode])
 
 
 def main():
