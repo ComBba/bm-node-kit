@@ -107,6 +107,7 @@ def confirm_metadata(root, record):
         manifest = load(file, outside=True)
     require(manifest["hardware"] == record["hardware"] and manifest["plan"] == record["plan"],
             "MANIFEST")
+    return manifest
 
 
 def recheck(root, record, node, release, sha256):

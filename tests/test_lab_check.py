@@ -127,3 +127,31 @@ class LabCheck(unittest.TestCase):
             with self.assertRaises(Invalid):
                 self.check.trust(self.root, 23456, wrong, fp)
         self.assertEqual((self.root / "known_hosts").read_bytes(), row)
+
+    def test_client_pair_matches_the_public_key_in_the_approved_image(self):
+        from unittest.mock import patch
+        private = self.root / "lab-key"
+        public = self.root / "lab-key.pub"
+        import os
+        with os.fdopen(os.open(private, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as out:
+            out.write(b"synthetic")
+        key = b"ssh-ed25519 " + base64.b64encode(b"synthetic") + b" lab\n"
+        public.write_bytes(key)
+        manifest = {"files": {"bm/lab-key.pub": hashlib.sha256(key).hexdigest()}}
+        with patch.object(self.check.subprocess, "run") as derive:
+            derive.return_value.stdout = key
+            self.check.client_identity(self.root, manifest)
+            self.assertIn("-y", derive.call_args.args[0])
+            derive.return_value.stdout = key.replace(b"ssh-ed25519", b"other")
+            with self.assertRaises(Invalid):
+                self.check.client_identity(self.root, manifest)
+            derive.reset_mock()
+            public.write_bytes(key.replace(b"lab", b"new"))
+            with self.assertRaises(Invalid):
+                self.check.client_identity(self.root, manifest)
+            derive.assert_not_called()
+            public.write_bytes(key)
+            (self.root / "lab-key-cert.pub").touch()
+            with self.assertRaises(Invalid):
+                self.check.client_identity(self.root, manifest)
+            derive.assert_not_called()

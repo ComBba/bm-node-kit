@@ -84,18 +84,36 @@ def no_removals(output):
                          output), "REMOVAL")
 
 
+def client_identity(root, manifest):
+    private = root / "lab-key"
+    public = root / "lab-key.pub"
+    cert = root / "lab-key-cert.pub"
+    info = private.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o077
+            and info.st_uid == os.getuid() and 0 < info.st_size < 4096, "KEY")
+    require(not cert.exists() and not cert.is_symlink() and public.is_file()
+            and not public.is_symlink() and public.stat().st_nlink == 1
+            and 0 < public.stat().st_size < 1024, "KEY")
+    data = public.read_bytes()
+    require(hashlib.sha256(data).hexdigest() == manifest["files"]["bm/lab-key.pub"]
+            and len(data.splitlines()) == 1 and data.split()[:1] == [b"ssh-ed25519"]
+            and len(data.split()) == 3, "KEY")
+    result = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", private],
+                            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=10)
+    require(result.stdout.split()[:2] == data.split()[:2], "KEY_PAIR")
+
+
 def connect(prepared, node, release, sha256):
     root = external_root(prepared)
     record = load(root / "receipt.json", outside=True)
     preflight(root, record, node, release, sha256)
-    confirm_metadata(root, record)
+    manifest = confirm_metadata(root, record)
     folder = root / "run-install"
     require(folder.resolve() == folder and folder.is_dir() and (folder / "spent").is_file()
             and (folder / "spent").read_text().strip() == record["manifest"], "PROVENANCE")
     log = (folder / "install.log").read_bytes()
     boot_order(log)
-    info = (root / "lab-key").lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_mode & 0o077, "KEY")
+    client_identity(root, manifest)
     fingerprint = serial_id(log)
     port = int((folder / "port").read_text())
     config = options(folder, port)
