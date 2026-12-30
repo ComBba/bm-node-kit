@@ -179,3 +179,15 @@ class Media(unittest.TestCase):
         self.assertLess(order.index("ssh.service"), order.index("bm-firstboot.service"))
         self.assertLess(order.index("bm-firstboot.service"), order.index("multi-user.target"))
         self.assertNotIn("cloud-final.service", service["Unit"].get("Wants", "").split())
+
+    def test_windows_entry_is_only_a_system_wsl_launcher(self):
+        from bmkit.validation import ROOT
+        text = (ROOT / "PREPARE.cmd").read_text(encoding="ascii")
+        self.assertIn(r"%SystemRoot%\System32\wsl.exe", text)
+        self.assertIn("DisableDelayedExpansion", text)
+        self.assertIn("if not exist", text)
+        self.assertIn("exit /b 2", text)
+        self.assertIn('--cd "%~dp0." --exec python3 -B -m bmkit prepare %*', text)
+        self.assertEqual(text.splitlines()[-1], "exit /b %errorlevel%")
+        for forbidden in ("--install", "--mount", "diskpart", "format ", "powershell", "sudo"):
+            self.assertNotIn(forbidden, text.lower())

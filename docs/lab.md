@@ -18,7 +18,11 @@ python3 -B -m bmkit prepare --lab --node node02 --release noble-r9700-v1 \
   --cache "$BM_CACHE" --output "$BM_OUT"
 ```
 
-Windows의 `PREPARE.cmd`는 같은 옵션을 WSL의 Linux Python으로 전달하고 종료 코드를 반환한다. 인수의 캐시와 출력은 WSL 파일 시스템의 경로를 쓴다. WSL이 없으면 종료 2다. 자동 설치나 USB 기록 도구 실행은 하지 않는다. 이 진입점의 Windows 실행 여부는 [현재 상태](../STATUS.md)와 별도로 대조한다.
+Windows의 `PREPARE.cmd`는 시스템 디렉터리의 [WSL](https://learn.microsoft.com/en-us/windows/wsl/basic-commands)을 지정하고 같은 옵션을 Linux Python으로 전달해 종료 코드를 반환한다. 현재 위치의 같은 이름 프로그램은 검색하지 않는다. Windows에서는 미리 준비한 WSL의 기본 배포판에 Linux 빌더와 동일한 도구가 필요하다. 인수의 캐시와 출력은 WSL 파일 시스템의 경로를 쓴다. WSL이 없으면 종료 2다. 자동 설치나 USB 기록 도구 실행은 하지 않는다. 이 진입점의 Windows 실행 여부는 [현재 상태](../STATUS.md)와 별도로 대조한다. 아래 예시의 두 디렉터리는 [WSL 파일 시스템](https://learn.microsoft.com/en-us/windows/wsl/filesystems) 안의 예시 경로다.
+
+```bat
+PREPARE.cmd --lab --node node02 --release noble-r9700-v1 --cache /var/tmp/bm-example/cache --output /var/tmp/bm-example/new
+```
 
 Linux 호스트에서는 검증된 ovmf 패키지를 전용 디렉터리에 풀고 두 파일을 복사한다. 기본 코드와 인증서가 등록된 초기 변수의 바이트를 고정하고 VM마다 따로 복제한다. 펌웨어 변수를 공유하거나 호스트의 부팅 정책을 변경하지 않는다.
 

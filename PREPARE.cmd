@@ -1,5 +1,6 @@
 @echo off
 setlocal DisableDelayedExpansion
-where wsl.exe >nul 2>&1 || exit /b 2
-wsl.exe --cd "%~dp0." --exec python3 -B -m bmkit prepare %*
+set "BM_WSL=%SystemRoot%\System32\wsl.exe"
+if not exist "%BM_WSL%" exit /b 2
+"%BM_WSL%" --cd "%~dp0." --exec python3 -B -m bmkit prepare %*
 exit /b %errorlevel%
