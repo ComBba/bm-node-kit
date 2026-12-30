@@ -1,0 +1,78 @@
+# 서명 부팅과 일회성 설치 시험
+
+이 절차의 대상은 **이번 실행에서 만든 새 QEMU 파일**이다. 실제 시스템 디스크, 외장 장치, 계정 등록이나 GPU 설치를 지원하지 않는다. 가상 응답과 합성 식별자는 실물 승인으로 사용할 수 없다. 두 노드의 공통 계획과 릴리스는 그대로 읽고 가상 장치 정보는 시험 경로 안에서만 사용한다.
+
+## 준비와 부팅
+
+[공급물 169개와 서명](supply.md)을 검증한 보존 사본이 필요하다. Python 3.12, OpenSSH 도구, GnuPG의 gpgv, Cosign 3.1.7, xorriso 1.5.6과 x86_64 QEMU를 준비한다. 시험은 관리자 권한 없이 수행한다. 아래 환경 변수는 저장소 밖의 접근이 제한된 전용 경로다. 부모 경로는 미리 만들고 `BM_OUT` 자체는 새 디렉터리 이름으로 둔다. 원본, 동시 시험, 가상 디스크의 최대 크기와 작업 여유를 함께 계산한다.
+
+```sh
+umask 077
+python3 -B -m bmkit.supply --help
+```
+
+Linux에서는 다음 명령으로 시작한다. 임시 디렉터리와 이미지를 위한 여유가 12 GiB 미만이면 빌드를 시작하지 않는다. 출력 디렉터리에 생성하는 시험용 개인키와 공개키, 개인화 ISO와 영수증은 공개하지 않는다. 이미지 안에는 시험용 공개키만 넣는다.
+
+```sh
+python3 -B -m bmkit prepare --lab --node node02 --release noble-r9700-v1 \
+  --cache "$BM_CACHE" --output "$BM_OUT"
+```
+
+Windows의 `PREPARE.cmd`는 같은 옵션을 WSL의 Linux Python으로 전달하고 종료 코드를 반환한다. 인수의 캐시와 출력은 WSL 파일 시스템의 경로를 쓴다. WSL이 없으면 종료 2다. 자동 설치나 USB 기록 도구 실행은 하지 않는다. 이 진입점의 Windows 실행 여부는 [현재 상태](../STATUS.md)와 별도로 대조한다.
+
+Linux 호스트에서는 검증된 ovmf 패키지를 전용 디렉터리에 풀고 두 파일을 복사한다. 기본 코드와 인증서가 등록된 초기 변수의 바이트를 고정하고 VM마다 따로 복제한다. 펌웨어 변수를 공유하거나 호스트의 부팅 정책을 변경하지 않는다.
+
+```sh
+python3 -B -m bmkit.supply --release noble-r9700-v1 --cache "$BM_CACHE"
+mkdir "$BM_FW"
+dpkg-deb -x "$BM_CACHE"/apt/tools/ovmf_*.deb "$BM_FW/unpacked"
+cp -L "$BM_FW/unpacked/usr/share/OVMF/OVMF_CODE_4M.ms.fd" "$BM_FW/"
+cp -L "$BM_FW/unpacked/usr/share/OVMF/OVMF_VARS_4M.ms.fd" "$BM_FW/"
+```
+
+빌드 출력에서 확인한 ISO SHA256을 별도 관리 기록에 보관한다. 실행할 때 매체와 함께 있는 영수증만 읽어서 승인 해시를 선택하지 않는다. 아래 `BM_CONFIRMED`는 빌드 때 따로 확인한 값을 뜻한다.
+
+```sh
+python3 -B -m bmkit.lab --prepared "$BM_OUT" --firmware "$BM_FW" \
+  --node node02 --release noble-r9700-v1 --sha256 "$BM_CONFIRMED" --case install
+```
+
+VM은 2 vCPU, 메모리 5 GiB, 새 32 GiB 희소 NVMe 하나, 유선 NIC 하나로 제한한다. 가상망은 외부 라우팅을 차단한다. 설치 성공 시험에서만 호스트의 루프백 임시 포트로 SSH를 전달한다. 입력이나 화면 조작 없이 첫 부팅까지 진행한다. SSH 검사는 실행 중인 같은 가상 머신에만 한다.
+
+관측한 직렬 로그에 첫 부팅 표식이 나타나면 아래 명령을 실행한다. 설치기와 무관한 첫 접속에서 받아들일 공개키 지문은 전용 직렬 채널로 확인한다. 알려진 키가 달라지면 접속을 중단한다. 관리 PC의 전역 SSH 설정과 기존 에이전트를 사용하지 않는다.
+
+```sh
+python3 -B -m bmkit.labcheck --prepared "$BM_OUT" --node node02 \
+  --release noble-r9700-v1 --sha256 "$BM_CONFIRMED"
+```
+
+시험을 모두 마친 뒤 같은 `labcheck`에 `--poweroff`를 붙인다. 모든 검사와 동기화가 성공해야 같은 설치 폴더에 종료 요청이 기록된다. 실행기가 QEMU에 ACPI 전원 종료를 요청하고 게스트 종료를 기다린다. 요청만으로 설치 성공을 기록하지 않는다.
+
+첫 부팅 서비스는 시험 사용자의 로그인 세션이 없고 공개키 방식과 SSH 서비스가 활성화됐는지 검사한다. 일회성 허가 소비, 설치 후반 성공, 로그인 전 확인, 호스트 신원과 SSH 준비가 직렬 로그에 이 순서로 각각 한 번만 있어야 한다.
+
+명령은 새 SSH 연결로 사용자·호스트명, 실행 중인 커널, 영어 언어 계층, 삭제가 없는 APT 결과와 정확한 57개 패키지 상태, 서비스, Codex 및 관리용 런타임을 확인한다. SFTP는 임의 바이트만 별도 시험 폴더에 전송한 뒤 내려받아 대조한다. 실제 장치나 계정의 원격 등록을 수행하지 않는다.
+
+## 쓰기 허용 조건
+
+1. Ubuntu Desktop 24.04.5.1 amd64의 서명과 실제 바이트를 검증한다. 원본의 설치 원본 목록과 `ubuntu-desktop-minimal`을 고정한다. GRUB 메뉴는 `autoinstall`과 로컬 설정 경로를 지정한다. 기본 저장장치 항목은 어떤 실험 대상에도 일치하지 않는다.
+2. 원본과 산출물의 EFI 부팅 영역, shim, GRUB, 커널을 대조한다. 새로 넣은 파일도 ISO에서 다시 읽고, 원본의 전체 SHA256을 다시 확인한다. 설치용 패키지의 실제 바이트와 고정 체크섬 목록은 빌드 때와 디스크 쓰기 전에 각각 대조한다. Secure Boot는 개인화 설정을 직접 인증하지 않으므로 호스트가 승인한 전체 이미지 해시와 내부 파일의 SHA256을 별도로 대조한다.
+3. 호스트는 노드와 릴리스, 공통 계획, 이미지 크기·해시와 가상 장치 명세를 확인한다. 지정한 기존 디스크 파일은 받지 않는다. 전용 폴더를 배타적으로 만들고 빈 파일의 장치 번호와 inode를 보관한다.
+4. 라이브 환경은 early-commands에서 Secure Boot, 제조사, 보드, CPU, NIC, NVMe 수, 전송 종류, 용량, 모델, udev 장치명·ID_SERIAL·ID_SERIAL_SHORT를 확인한다. 추가 드라이브, 파티션, 마운트, 파일 시스템과 서명은 거부한다. 호스트는 희소 파일의 할당 블록까지 확인해 서명 없는 기존 데이터도 거부한다.
+5. 한 번만 연결되는 가상 직렬 채널로 일치 결과와 매니페스트 해시를 전달한다. 호스트는 입력 영수증·공통 계획·ISO의 실제 바이트를 다시 대조한다. 소비 기록을 배타적으로 만든 뒤 파일과 디렉터리를 동기화하고 응답한다. 응답이 유실돼도 기존 허가는 소비된 상태다.
+6. 실제 udev 전체 일련번호와 정확하게 일치하는 GPT·ESP·ext4 설정을 라이브 메모리에 교체한다. Subiquity가 설정을 다시 읽는다. 설치 후반에 삭제 금지 조건으로 로컬 패키지를 설치하고 SSH 구성과 SFTP를 먼저 검사한다. 새 계정과 키는 이 폐기용 시험에서만 생성한다. 기존 SSH 서버와 설치 경로가 있으면 인계를 중단한다.
+
+## 실패와 재개
+
+같은 명령에서 `--case`만 바꿔 각 시험을 실행한다. 정상 시험 폴더를 재사용하지 않는다.
+
+|시험|확인할 결과|
+|---|---|
+|`extra`, `wrong-board`, `wrong-disk`|대상 불일치로 자동 정지. 가상 디스크의 전후 비교 일치|
+|`existing`|서명이 없는 데이터 한 바이트도 보존|
+|`missing`|응답이 없어 저장장치 설정을 발급하지 않음|
+|`interrupt` 다음 `replay`|응답 직전 중단 후 같은 빈 가상 디스크로 재부팅해도 허가 재사용 거부|
+|빌드 후 입력 변경|다른 노드·판본·공통 계획, 매체 값 또는 바이트 변경 시 VM 시작 전 거부|
+
+결과는 시험 폴더에서만 확인한다. 거부 시험은 직렬 중단 표식과 각 디스크의 inode·논리 크기·할당량·수정 시각과 전체 내용의 SHA256을 모두 대조한다. 각 시험의 `*.comparison.json`은 이 순서로 기록한 전후 값이고 `*.writes.json`은 전후의 쓰기·폐기 계수다. 희소 디스크도 논리 크기 전체를 읽으므로 실제 할당량과 읽기 비용은 다르다. [QEMU 모니터](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html)는 자식 프로세스 전용 파이프만 쓴다. 첫 명령을 실행하기 전과 정지 시점에 `query-blockstats`로 각 가상 NVMe의 쓰기·폐기 횟수와 바이트, 실패·잘못된 요청 횟수를 확인한다. 거부 시험에서 어느 항목이나 변하면 실패다. 정상 설치에서는 실제 쓰기가 있어야 한다. 이미 설치를 시작한 디스크를 지우거나 재시도하지 않는다. 실패한 설치물은 정지해 두고 별도 폴더에 새 시험을 준비한다.
+
+2026-12-31에 [Canonical 설치 설정](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html), [Ubuntu Secure Boot](https://documentation.ubuntu.com/security/security-features/platform-protections/secure-boot/), [QEMU 실행 옵션](https://www.qemu.org/docs/master/system/invocation.html)과 원본의 ubuntu-desktop-bootstrap 24.04.5.1 구현을 대조했다. 실제 장비의 펌웨어, NVMe 일련번호와 배선은 별도 확인 대상이다.

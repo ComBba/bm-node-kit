@@ -1,0 +1,116 @@
+import base64
+import hashlib
+import tempfile
+from pathlib import Path
+import unittest
+
+from bmkit.validation import Invalid
+
+
+class LabCheck(unittest.TestCase):
+    def setUp(self):
+        from bmkit import labcheck
+        self.check = labcheck
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def test_reject_host_id_missing_changed_or_ambiguous(self):
+        synthetic = hashlib.sha256(b"synthetic").digest()
+        value = "SHA256:" + base64.b64encode(synthetic).decode().rstrip("=")
+        good = b"BM_HOST_ID " + value.encode() + b"\r\n"
+        self.assertEqual(self.check.serial_id(good), value)
+        for bad in (b"", good + good, b"BM_HOST_ID fake", b"BM_HOST_ID \n",
+                    b"BM_HOST_ID " + b"a"*43):
+            with self.assertRaises(Invalid):
+                self.check.serial_id(bad)
+
+    def test_host_key_must_match_out_of_band_id_and_previous_record(self):
+        data = b"synthetic public record"
+        raw = base64.b64encode(data)
+        fp = "SHA256:" + base64.b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+        row = b"[127.0.0.1]:23456 " + b"ssh-ed25519 " + raw + b"\n"
+        for bad in (row*2, row.replace(b"23456", b"23457"), b"invalid",
+                    row.replace(raw, b"invalid!"), row.replace(b"ed25519", b"rsa")):
+            with self.assertRaises(Invalid):
+                self.check.trust(self.root, 23456, bad, fp)
+        with self.assertRaises(Invalid):
+            self.check.trust(self.root, 23456, row, "invalid")
+        self.assertFalse(list(self.root.iterdir()))
+        self.check.trust(self.root, 23456, row, fp)
+        self.check.trust(self.root, 23456, row, fp)
+        known = self.root / "known_hosts"
+        known.write_bytes(b"prior\n")
+        with self.assertRaises(Invalid):
+            self.check.trust(self.root, 23456, row, fp)
+        self.assertEqual(known.read_bytes(), b"prior\n")
+
+    def test_new_sessions_ignore_local_config_and_agent(self):
+        options = self.check.options(self.root, 23456)
+        for value in ("/dev/null", "BatchMode=yes", "IdentityAgent=none",
+                      "StrictHostKeyChecking=yes", "ControlPath=none", "ControlMaster=no",
+                      "IdentitiesOnly=yes", "ForwardAgent=no", "Port=23456"):
+            self.assertIn(value, options)
+        for bad in (-1, 80, 65536, "other"):
+            with self.assertRaises(Invalid):
+                self.check.options(self.root, bad)
+
+    def test_install_summary_must_confirm_no_removals(self):
+        good = "13 upgraded, 44 newly installed, 0 to remove and 0 not upgraded."
+        self.check.no_removals(good)
+        for bad in ("", good.replace("0 to remove", "10 to remove"),
+                    good + "\n" + good, "0 to remove", "missing"):
+            with self.assertRaises(Invalid):
+                self.check.no_removals(bad)
+
+    def test_target_checks_include_epoch_architecture_and_language(self):
+        from bmkit.supply import release_files
+        expected = self.check.packages(release_files("noble-r9700-v1"))
+        self.assertEqual(len(expected), 57)
+        self.assertEqual(expected["openssh-server"], ("1:9.6p1-3ubuntu13.20", "amd64"))
+        self.assertEqual(expected["git-man"][1], "all")
+        valid = "".join(f"{key} {ver} {arch} installed\n" for key, (ver, arch) in expected.items())
+        self.check.assert_packages(valid, expected)
+        for altered in (valid + valid, valid.replace(" installed", " unpacked", 1),
+                        valid.replace("amd64", "arm64", 1), valid.replace("1:9.6", "9.6"),
+                        valid.partition("\n")[2]):
+            with self.assertRaises(Invalid):
+                self.check.assert_packages(altered, expected)
+
+    def test_poweroff_request_is_local_exclusive_and_bound_to_spent_record(self):
+        folder = self.root / "run-install"
+        folder.mkdir()
+        digest = "a"*64
+        path = folder / "poweroff"
+        with self.assertRaises((Invalid, OSError)):
+            self.check.request_poweroff(self.root)
+        self.assertFalse(path.exists())
+        spent = folder / "spent"
+        spent.write_text("incorrect")
+        with self.assertRaises(Invalid):
+            self.check.request_poweroff(self.root)
+        self.assertFalse(path.exists())
+        spent.write_text(digest + "\n")
+        self.check.request_poweroff(self.root)
+        self.assertEqual(path.read_text(), digest + "\n")
+        with self.assertRaises((OSError, Invalid)):
+            self.check.request_poweroff(self.root)
+        self.assertEqual(path.read_text(), digest + "\n")
+
+    def test_shutdown_never_sent_if_ssh_verification_failed(self):
+        from unittest.mock import patch
+        with patch.object(self.check, "connect", return_value=[]), \
+             patch.object(self.check, "session", return_value="wrong"), \
+             patch.object(self.check, "request_poweroff") as request:
+            with self.assertRaises(Invalid):
+                self.check.verify_guest(self.root, "node02", "noble-r9700-v1", "a"*64, poweroff=True)
+            request.assert_not_called()
+
+    def test_only_one_complete_install_and_authenticated_prelogin_sequence(self):
+        stages = [b"BM_GRANT_CONSUMED", b"BM_LATE_OK", b"BM_FIRSTBOOT_PRELOGIN",
+                  b"BM_HOST_ID ", b"BM_FIRSTBOOT_SSH_OK"]
+        self.check.boot_order(b"\n".join(stages))
+        for bad in (stages[1:], stages[:-1], stages[:2] + stages[3:], stages*2,
+                    stages[::-1], stages + [b"BM_INSTALL_ERROR"], stages + [b"BM_STOP_DISK"]):
+            with self.assertRaises(Invalid):
+                self.check.boot_order(b"\n".join(bad))

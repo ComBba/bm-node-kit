@@ -1,0 +1,301 @@
+"""호스트에서 만든 폐기용 QEMU 파일 하나에만 일회성 허가를 보낸다."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import os
+import re
+import stat
+import select
+import time
+
+from . import labguard
+from .monitor import Monitor, compare, wait_for_shutdown
+from .validation import Invalid, load, require
+from .supply import check_blob, external_root
+from .plan import plans
+
+
+def new_disk(base, target):
+    labguard.validate(target, target)
+    disk = base / "blank.raw"
+    with disk.open("xb") as out:
+        out.truncate(target["size"])
+        os.fsync(out.fileno())
+        info = os.fstat(out.fileno())
+    with (base / "created").open("x") as marker:
+        json.dump([info.st_dev, info.st_ino], marker)
+    return disk
+
+
+def untouched(base, target):
+    disk = base / "blank.raw"
+    info = disk.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_blocks == 0
+            and info.st_size == target["size"], "NOT_EMPTY")
+    require([info.st_dev, info.st_ino] == json.loads((base / "created").read_text()), "REPLACED")
+
+
+def grant(base, target, digest, message):
+    require(isinstance(message, dict) and set(message) == {"hardware", "manifest"}
+            and re.fullmatch("[a-f0-9]{64}", digest) and message["manifest"] == digest,
+            "REQUEST")
+    labguard.validate(target, message["hardware"])
+    untouched(base, target)
+    # 빈 파일도 소비된 허가다. 기록과 디렉터리가 동기화된 뒤에만 응답한다.
+    with (base / "spent").open("x") as marker:
+        marker.write(digest + "\n")
+        marker.flush()
+        os.fsync(marker.fileno())
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return f"ALLOW {digest}\n".encode("ascii")
+
+
+FIRMWARE = {
+    "OVMF_CODE_4M.ms.fd": (3653632, "1286f2a3217d09b374d05951355d7a561c8bacecd74845c8a1fbb71a48c0de8d"),
+    "OVMF_VARS_4M.ms.fd": (540672, "a9b2b13aba3d4629593913471af7545bd8eef1d414f33cab4c86fff7d5bc09b9"),
+}
+CASES = ("install", "missing", "wrong-board", "wrong-disk", "extra", "existing", "interrupt",
+         "replay")
+
+
+def preflight(root, record, node, release, sha256):
+    target = labguard.expected(node)
+    labguard.validate(target, record["hardware"])
+    require(set(record) == {"hardware", "plan", "image", "manifest", "bytes", "efi"}
+            and release == target["release"] and sha256 == record["image"]
+            and all(re.fullmatch("[a-f0-9]{64}", record[k]) for k in ("manifest", "image", "efi")),
+            "RECEIPT")
+    plan = next(row for row in plans() if row["name"] == node)
+    require(hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest() == record["plan"],
+            "PLAN")
+    check_blob(root, "lab.iso", (record["bytes"], sha256))
+    return target
+
+
+def recheck(root, record, node, release, sha256):
+    current = load(root / "receipt.json", outside=True)
+    require(current == record, "INPUT_CHANGED")
+    preflight(root, current, node, release, sha256)
+
+
+def qemu(target, channel, case, port):
+    labguard.validate(target, target)
+    require(case in CASES and type(port) is int and 1024 <= port <= 65535, "CASE")
+    require(re.fullmatch(r"/[A-Za-z0-9./_-]+", channel), "CONTROL")
+    forward = f",hostfwd=tcp:127.0.0.1:{port}-:22" if case == "install" else ""
+    board = "WRONG" if case == "wrong-board" else target["board"]
+    serial = "WRONG" if case == "wrong-disk" else target["short"]
+    args = [
+        "qemu-system-x86_64", "-machine", "q35,smm=on",
+        "-accel", "tcg,thread=multi,tb-size=512", "-cpu", "max", "-m", "5120", "-smp", "2",
+        "-display", "none", "-monitor", "none", "-qmp", "stdio", "-S", "-no-shutdown",
+        "-serial", "file:" + case + ".log",
+        "-global", "driver=cfi.pflash01,property=secure,value=on",
+        "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=OVMF_CODE_4M.ms.fd",
+        "-drive", "if=pflash,unit=1,format=raw,file=OVMF_VARS_4M.ms.fd",
+        "-smbios", f"type=2,manufacturer=BM-LAB,product={board}",
+        "-drive", "if=none,id=target,file=blank.raw,format=raw",
+        "-device", f"nvme,drive=target,serial={serial}",
+        "-netdev", "user,id=net0,restrict=on,ipv6=off" + forward, "-device", "e1000e,netdev=net0",
+        "-drive", "if=ide,media=cdrom,readonly=on,file=../lab.iso,format=raw",
+        "-boot", "order=c,once=d", "-device", "virtio-serial-pci",
+        "-chardev", "socket,id=control,path=" + channel,
+        "-device", "virtserialport,chardev=control,name=org.bmkit.lab",
+    ]
+    if case == "extra":
+        args += ["-drive", "if=none,id=other,file=extra.raw,format=raw",
+                 "-device", "nvme,drive=other,serial=EXTRA"]
+    if case != "install":
+        args.append("-no-reboot")
+    return args
+
+
+def provision(root, firmware, target, case):
+    folder = root / ("run-interrupt" if case == "replay" else "run-" + case)
+    if case == "replay":
+        require(folder.is_dir() and folder.resolve() == folder and (folder / "spent").is_file()
+                and not (folder / "spent").is_symlink()
+                and not (folder / "replay.log").exists()
+                and not (folder / "replay.log").is_symlink(), "NOT_INTERRUPTED")
+        untouched(folder, target)
+        check_blob(folder, "OVMF_CODE_4M.ms.fd", FIRMWARE["OVMF_CODE_4M.ms.fd"])
+        info = (folder / "OVMF_VARS_4M.ms.fd").lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "FIRMWARE")
+        return folder
+    folder.mkdir(mode=0o700)
+    for name, pin in FIRMWARE.items():
+        check_blob(firmware, name, pin)
+        shutil.copyfile(firmware / name, folder / name)
+        check_blob(folder, name, pin)
+    disk = new_disk(folder, target)
+    if case == "extra":
+        with (folder / "extra.raw").open("xb") as out:
+            out.truncate(1024**3)
+    if case == "existing":
+        with disk.open("r+b") as out:
+            out.seek(-1, os.SEEK_END)
+            out.write(b"x")
+            out.flush()
+            os.fsync(out.fileno())
+    return folder
+
+
+def snapshot(folder):
+    result = {}
+    for path in sorted(folder.glob("*.raw")):
+        info = path.lstat()
+        require(path.name in {"blank.raw", "extra.raw"} and stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 1, "DISK_FILE")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as file:
+            require(os.path.samestat(info, os.fstat(file.fileno())), "REPLACED")
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+            after = os.fstat(file.fileno())
+        require(info.st_mtime_ns == after.st_mtime_ns and info.st_size == after.st_size
+                and info.st_blocks == after.st_blocks, "CHANGED")
+        result[path.name] = [info.st_ino, info.st_size, info.st_blocks, info.st_mtime_ns, digest]
+    require("blank.raw" in result, "DISK_FILE")
+    return result
+
+
+def serve(monitor, listener, folder, target, digest, case, confirm):
+    listener.settimeout(30)
+    conn, _ = listener.accept()
+    with conn:
+        end = time.monotonic() + 2400
+        while not select.select([conn], [], [], 2)[0]:
+            if monitor.state() == "shutdown":
+                return False
+            require(time.monotonic() < end, "BOOT_TIMEOUT")
+        conn.settimeout(10)
+        request = conn.makefile("rb").readline(8192)
+        if not request:
+            return False
+        require(request.endswith(b"\n"), "REQUEST")
+        message = json.loads(request)
+        if case == "missing":
+            conn.sendall(b"DENY\n")
+            return False
+        try:
+            confirm()
+            response = grant(folder, target, digest, message)
+        except (OSError, ValueError):
+            conn.sendall(b"DENY\n")
+            return False
+        if case == "interrupt":
+            monitor.call("stop")
+            return False
+        require(case == "install", "UNEXPECTED_GRANT")
+        conn.sendall(response)
+        print("BM_LAB_GRANTED", flush=True)
+        return True
+
+
+def boot_order(log):
+    required = (b"BM_GRANT_CONSUMED", b"BM_LATE_OK", b"BM_FIRSTBOOT_PRELOGIN",
+                b"BM_HOST_ID ", b"BM_FIRSTBOOT_SSH_OK")
+    require(all(log.count(marker) == 1 for marker in required)
+            and all(marker not in log for marker in (b"BM_INSTALL_ERROR", b"BM_STOP_",
+                    b"BM_FIRSTBOOT_FAIL", b"BM_LATE_FAIL")), "BOOT")
+    offsets = [log.index(marker) for marker in required]
+    require(offsets == sorted(offsets), "ORDER")
+
+
+def run(prepared, firmware, node, release, sha256, case):
+    root = external_root(prepared)
+    record = load(root / "receipt.json", outside=True)
+    target = preflight(root, record, node, release, sha256)
+    require(shutil.disk_usage(root).free >= 16 * 1024**3, "SPACE")
+    folder = provision(root, external_root(firmware), target, case)
+    before = snapshot(folder)
+    def confirm():
+        recheck(root, record, node, release, sha256)
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    if case == "install":
+        (folder / "port").write_text(str(port) + "\n")
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as listener:
+        control = tmp + "/gate.sock"
+        listener.bind(control)
+        listener.listen(1)
+        command = qemu(target, control, case, port)
+        with (folder / (case + ".stderr")).open("xb") as log:
+            with subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=log) as child:
+                try:
+                    monitor = Monitor(child)
+                    require(monitor.state() == "prelaunch", "QMP_START")
+                    initial = monitor.snapshot(case)
+                    require(all(not any(stats.values()) for stats in initial.values()), "INITIAL_IO")
+                    monitor.call("cont")
+                    allowed = serve(monitor, listener, folder, target, record["manifest"],
+                                    case, confirm)
+                    if case == "interrupt":
+                        require(monitor.state() == "paused", "INTERRUPT")
+                    else:
+                        wait_for_shutdown(monitor, folder, record["manifest"], allowed)
+                    final = monitor.snapshot(case)
+                    with (folder / (case + ".writes.json")).open("x") as stats:
+                        json.dump([initial, final], stats)
+                    monitor.call("quit")
+                    require(child.wait(timeout=30) == 0, "QEMU_EXIT")
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                        child.wait(timeout=30)
+    after = snapshot(folder)
+    with (folder / (case + ".comparison.json")).open("x") as changes:
+        json.dump([before, after], changes)
+    compare(initial, final, case)
+    serial = (folder / (case + ".log")).read_bytes()
+    require(b"Secure boot enabled" in serial, "SECURE_BOOT")
+    if case == "install":
+        require(allowed and before != after, "INSTALL")
+        boot_order(serial)
+    else:
+        require(not allowed and before == after and b"BM_GRANT_CONSUMED" not in serial, "WROTE")
+        if case == "interrupt":
+            require((folder / "spent").is_file() and b"BM_PAYLOAD_OK" in serial, "INTERRUPT")
+        else:
+            require(b"BM_STOP_" in serial and b"BM_INSTALL_ERROR" in serial, "NO_STOP")
+        if case == "existing":
+            with (folder / "blank.raw").open("rb") as f:
+                f.seek(-1, os.SEEK_END)
+                require(f.read() == b"x", "DATA")
+    print(f"PASS {case}", flush=True)
+
+
+def main():
+    from .__main__ import Parser
+    parser = Parser(allow_abbrev=False)
+    parser.add_argument("--prepared", type=Path, required=True)
+    parser.add_argument("--firmware", type=Path, required=True)
+    parser.add_argument("--node", required=True)
+    parser.add_argument("--release", required=True)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--case", choices=CASES, required=True)
+    try:
+        run(**vars(parser.parse_args()))
+    except Invalid as exc:
+        print(f"실험 중단 [{exc}]", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+        print("실험 중단 [LAB]", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

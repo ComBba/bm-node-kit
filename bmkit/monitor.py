@@ -1,0 +1,93 @@
+"""자식 QEMU의 전용 파이프로만 가상 NVMe 쓰기 전후를 대조한다."""
+
+import json
+import os
+import select
+import time
+
+from .validation import require
+
+
+WRITES = ("wr_operations", "wr_bytes", "failed_wr_operations", "invalid_wr_operations",
+          "unmap_operations", "unmap_bytes", "failed_unmap_operations", "invalid_unmap_operations")
+
+
+def counters(rows, case):
+    expected = {"target", "other"} if case == "extra" else {"target"}
+    result = {}
+    for row in rows:
+        device = row.get("device")
+        if device not in {"target", "other"}:
+            continue
+        stats = row["stats"]
+        require(device not in result and stats.get("account_invalid") is True
+                and stats.get("account_failed") is True, "ACCOUNTING")
+        require(all(type(stats.get(k)) is int and stats[k] >= 0 for k in WRITES), "STATS")
+        result[device] = {key: stats[key] for key in WRITES}
+    require(result.keys() == expected, "DEVICES")
+    return result
+
+
+def compare(before, after, case):
+    require(before.keys() == after.keys() and all(not any(stats.values())
+            for stats in before.values()), "INITIAL_IO")
+    if case == "install":
+        require(after["target"]["wr_operations"] > 0 and after["target"]["wr_bytes"] > 0, "NO_IO")
+    else:
+        require(before == after, "WRITES")
+
+
+class Monitor:
+    def __init__(self, child):
+        self.child = child
+        self.buffer = b""
+        self.index = 0
+        require("QMP" in self.read(time.monotonic() + 30), "QMP")
+        self.call("qmp_capabilities")
+
+    def read(self, deadline):
+        while b"\n" not in self.buffer:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0 and select.select([self.child.stdout], [], [], remaining)[0],
+                    "QMP_TIMEOUT")
+            data = os.read(self.child.stdout.fileno(), 65536)
+            require(data and len(self.buffer) < 1024**2, "QMP_IO")
+            self.buffer += data
+        line, _, self.buffer = self.buffer.partition(b"\n")
+        return json.loads(line)
+
+    def call(self, operation):
+        require(operation in {"qmp_capabilities", "query-blockstats", "query-status",
+                              "stop", "cont", "system_powerdown", "quit"}, "OPERATION")
+        self.index += 1
+        data = json.dumps({"execute": operation, "id": self.index}).encode() + b"\n"
+        self.child.stdin.write(data)
+        self.child.stdin.flush()
+        end = time.monotonic() + 30
+        while True:
+            row = self.read(end)
+            if "event" in row:
+                continue
+            require(row.get("id") == self.index and "return" in row, "QMP_REPLY")
+            return row["return"]
+
+    def state(self):
+        return self.call("query-status")["status"]
+
+    def snapshot(self, case):
+        return counters(self.call("query-blockstats"), case)
+
+
+def wait_for_shutdown(monitor, folder, digest, allowed):
+    end = time.monotonic() + (21600 if allowed else 180)
+    request = folder / "poweroff"
+    sent = False
+    while monitor.state() != "shutdown":
+        require(time.monotonic() < end, "POWER_TIMEOUT")
+        if allowed and not sent and request.exists():
+            require(request.is_file() and not request.is_symlink() and request.stat().st_nlink == 1
+                    and request.read_bytes() == (digest + "\n").encode("ascii"), "POWER_REQUEST")
+            monitor.call("system_powerdown")
+            end = time.monotonic() + 300
+            sent = True
+        time.sleep(2)

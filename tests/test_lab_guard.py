@@ -76,3 +76,188 @@ class LabGuard(unittest.TestCase):
         for bad in ("*", "a?", "foo[0]", self.report["short"], self.report["serial"].lower()):
             with self.assertRaises(ValueError):
                 self.guard.storage(self.report | {"serial": bad}, "a"*64, permit)
+
+
+class Permit(unittest.TestCase):
+    def setUp(self):
+        from bmkit import lab, labguard
+        self.lab = lab
+        self.expected = labguard.expected("node02")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.disk = lab.new_disk(self.base, self.expected)
+        self.manifest = hashlib.sha256(b"test").hexdigest()
+        self.message = {"hardware": self.expected, "manifest": self.manifest}
+
+    def ask(self, request=None):
+        return self.lab.grant(self.base, self.expected, self.manifest,
+                              self.message if request is None else request)
+
+    def test_atomically_consume_before_guest_can_write(self):
+        self.assertEqual(self.ask(), b"ALLOW " + self.manifest.encode() + b"\n")
+        self.assertTrue((self.base / "spent").is_file())
+        self.assertEqual(self.disk.stat().st_blocks, 0)
+        with self.assertRaises((ValueError, FileExistsError)):
+            self.ask()
+        with self.assertRaises((ValueError, FileExistsError)):
+            self.lab.new_disk(self.base, self.expected)
+
+    def test_interrupt_before_reply_cannot_replay(self):
+        (self.base / "spent").touch()
+        with self.assertRaises((ValueError, FileExistsError)):
+            self.ask()
+        self.assertEqual(self.disk.stat().st_blocks, 0)
+
+    def test_reject_unrecognised_request_without_touching_disk(self):
+        for bad in ({}, self.message | {"manifest": "0"*64},
+                    self.message | {"hardware": self.expected | {"blank": False}},
+                    self.message | {"extra": False}):
+            with self.assertRaises(ValueError):
+                self.ask(bad)
+        self.assertEqual(self.disk.stat().st_blocks, 0)
+        self.assertFalse((self.base / "spent").exists())
+
+    def test_nonzero_byte_at_end_even_without_signature(self):
+        with self.disk.open("r+b") as stream:
+            stream.seek(-1, os.SEEK_END)
+            stream.write(b"x")
+        before = self.disk.stat()
+        with self.assertRaises(ValueError):
+            self.ask()
+        self.assertEqual(before.st_mtime_ns, self.disk.stat().st_mtime_ns)
+
+    def test_alias_and_changed_size_are_not_blank(self):
+        alias = self.base / "link"
+        os.link(self.disk, alias)
+        with self.assertRaises(ValueError):
+            self.ask()
+        self.disk.unlink()
+        self.disk.symlink_to(alias)
+        with self.assertRaises(ValueError):
+            self.ask()
+        self.disk.unlink()
+        self.disk.write_bytes(b"")
+        with self.assertRaises(ValueError):
+            self.ask()
+
+
+class Launch(unittest.TestCase):
+    def setUp(self):
+        from bmkit import lab, labguard
+        self.lab = lab
+        self.target = labguard.expected("node02")
+
+    def test_limited_vm_command_has_no_host_devices_or_public_network(self):
+        cmd = self.lab.qemu(self.target, "/tmp/gate.sock", "install", 23456)
+        joined = " ".join(cmd)
+        for value in ("q35,smm=on", "tcg", "restrict=on", "127.0.0.1:23456-:22",
+                      "file=blank.raw", "readonly=on", "org.bmkit.lab", "once=d"):
+            self.assertIn(value, joined)
+        for forbidden in ("/dev/", "host_device", "0.0.0.0", "usb-host", "vfio", "bridge=",
+                          "virtfs", "cdrom=/", "hostfwd=tcp::"):
+            self.assertNotIn(forbidden, joined)
+        self.assertEqual(joined.count("nvme,drive="), 1)
+        extra = self.lab.qemu(self.target, "/tmp/gate.sock", "extra", 23456)
+        self.assertEqual(" ".join(extra).count("nvme,drive="), 2)
+        self.assertNotIn("hostfwd", " ".join(extra))
+
+    def test_host_independently_binds_image_release_and_node(self):
+        from bmkit.prepare import manifest
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            image = root / "lab.iso"
+            image.write_bytes(b"synthetic")
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            receipt = {"hardware": self.target, "plan": manifest(root, "node02")["plan"],
+                       "image": digest, "bytes": image.stat().st_size, "manifest": "b"*64,
+                       "efi": "f"*64}
+            for bad in (receipt | {"plan": "f"*64}, receipt | {"bytes": 0},
+                        receipt | {"image": "0"*64}, receipt | {"manifest": "extra"}):
+                with self.assertRaises(ValueError):
+                    self.lab.preflight(root, bad, "node02", "noble-r9700-v1", digest)
+            self.lab.preflight(root, receipt, "node02", "noble-r9700-v1", digest)
+            image.write_bytes(b"Synthetic")
+            with self.assertRaises(ValueError):
+                self.lab.preflight(root, receipt, "node02", "noble-r9700-v1", digest)
+
+    def test_no_other_machine_or_extra_nic_on_same_approval(self):
+        for bad in (self.target | {"serial": "other"}, self.target | {"board": "hardware"},
+                    self.target | {"nic": self.target["nic"] * 2}):
+            with self.assertRaises(ValueError):
+                self.lab.qemu(bad, "/tmp/gate.sock", "install", 23456)
+
+    def test_compare_each_disk_content_even_when_size_allocation_and_mtime_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, extra = root / "blank.raw", root / "extra.raw"
+            target.write_bytes(b"original")
+            extra.write_bytes(b"untouched")
+            before = self.lab.snapshot(root)
+            original = target.stat()
+            target.write_bytes(b"modified")
+            os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+            after = self.lab.snapshot(root)
+            self.assertNotEqual(before["blank.raw"], after["blank.raw"])
+            self.assertEqual(before["extra.raw"], after["extra.raw"])
+            self.assertIn(hashlib.sha256(b"original").hexdigest(), before["blank.raw"])
+            self.assertIn(hashlib.sha256(b"modified").hexdigest(), after["blank.raw"])
+
+    def test_snapshot_rejects_substitution_and_unexpected_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target = root / "blank.raw"
+            other = root / "unrelated"
+            other.write_bytes(b"keep")
+            os.link(other, target)
+            with self.assertRaises((ValueError, OSError)):
+                self.lab.snapshot(root)
+            target.unlink()
+            target.symlink_to(other)
+            with self.assertRaises((ValueError, OSError)):
+                self.lab.snapshot(root)
+            target.unlink()
+            target.touch()
+            (root / "unexpected.raw").touch()
+            with self.assertRaises((ValueError, OSError)):
+                self.lab.snapshot(root)
+            self.assertEqual(other.read_bytes(), b"keep")
+
+    def test_approval_cannot_outlive_a_changed_input(self):
+        from bmkit.prepare import manifest
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            image = root / "lab.iso"
+            image.write_bytes(b"synthetic")
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            receipt = {"hardware": self.target, "plan": manifest(root, "node02")["plan"],
+                       "image": digest, "bytes": image.stat().st_size, "manifest": "b"*64,
+                       "efi": "f"*64}
+            path = root / "receipt.json"
+            path.write_text(json.dumps(receipt))
+            self.lab.recheck(root, receipt, "node02", "noble-r9700-v1", digest)
+            for key in ("efi", "plan", "manifest"):
+                path.write_text(json.dumps(receipt | {key: "0"*64}))
+                with self.assertRaises(ValueError):
+                    self.lab.recheck(root, receipt, "node02", "noble-r9700-v1", digest)
+            path.write_text(json.dumps(receipt))
+            image.write_bytes(b"changed!!")
+            with self.assertRaises(ValueError):
+                self.lab.recheck(root, receipt, "node02", "noble-r9700-v1", digest)
+
+    def test_replay_never_accepts_a_redirected_log(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            folder = root / "run-interrupt"
+            folder.mkdir()
+            (folder / "spent").write_text("a"*64 + "\n")
+            disk = self.lab.new_disk(folder, self.target)
+            self.assertEqual(json.loads((folder / "created").read_text())[1], disk.stat().st_ino)
+            (folder / "replay.log").symlink_to(root / "outside")
+            from unittest.mock import patch
+            (folder / "OVMF_VARS_4M.ms.fd").touch()
+            with patch("bmkit.lab.check_blob"), self.assertRaises(ValueError):
+                self.lab.provision(root, root, self.target, "replay")
+            self.assertFalse((root / "outside").exists())
