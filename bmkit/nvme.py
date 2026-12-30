@@ -17,7 +17,7 @@ CHECK = b"qmp_enter_query_name {}\n"
 CONTINUE = b"qmp_enter_cont {}\n"
 QUIT = b"qmp_enter_quit {}\n"
 START = (CHECK, CONTINUE)
-PAUSED = ("install", "existing", "replay", "interrupt")
+PAUSED = ("install", "existing", "replay", "interrupt", "changed")
 PHASES = {"complete": START + (CHECK, QUIT),
           "before": START + (CHECK,),
           "interrupt": START + (CHECK, CHECK, QUIT),
@@ -118,6 +118,9 @@ def summary(folder, case, digest):
     record = {"case": case, "manifest": digest, "qemu": "11.1.2",
               "events": EVENTS, "trace": hashlib.sha256(raw).hexdigest()}
     sources = ["log", "comparison.json", "writes.json"]
+    if case == "changed":
+        require(evidence(folder / "changed.reason", 32) == b"INPUT_CHANGED\n", "NO_INPUT_CHANGE")
+        sources.append("reason")
     if case == "install" and os.path.lexists(folder / "install.before-grant.json"):
         sources.append("before-grant.json")
     for suffix in sources:
@@ -138,6 +141,7 @@ def finish(folder, case, digest):
 def review(folder, case, digest):
     proof = folder / (case + ".nvme.json")
     if not os.path.lexists(proof) and not os.path.lexists(folder / (case + ".trace")):
+        require(case != "changed", "TRACE_INCOMPLETE")
         return {"status": "NOT_RUN", "scope": "vm"}
     counts, expected = summary(folder, case, digest)
     require(evidence(proof, 4096) == expected, "TRACE_RECORD")

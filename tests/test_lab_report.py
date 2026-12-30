@@ -63,6 +63,14 @@ class Report(unittest.TestCase):
                 self.assertNotIn("deallocate", result["nvme"])
                 self.assertNotIn("write_zeroes", result["nvme"])
 
+    def test_change_case_is_not_satisfied_by_an_ordinary_denial(self):
+        folder = self.save("changed", self.denied, [self.zero]*2, [self.empty]*2)
+        for contents in (None, b"PLAN\n", b"INPUT_CHANGED\n"):
+            if contents:
+                (folder / "changed.reason").write_bytes(contents)
+            with self.subTest(contents=contents), self.assertRaises((Invalid, OSError)):
+                self.read("changed", self.empty)
+
     def test_new_observation_has_vm_scope_and_partial_evidence_is_rejected(self):
         from bmkit import nvme
         folder = self.save("missing", self.denied, [self.zero]*2, [self.empty]*2)

@@ -43,12 +43,13 @@ def untouched(base, target):
     require([info.st_dev, info.st_ino] == json.loads((base / "created").read_text()), "REPLACED")
 
 
-def grant(base, target, digest, message):
+def grant(base, target, digest, message, *, case="install"):
     require(isinstance(message, dict) and set(message) == {"hardware", "manifest"}
             and re.fullmatch("[a-f0-9]{64}", digest) and message["manifest"] == digest,
             "REQUEST")
     labguard.validate(target, message["hardware"])
     untouched(base, target)
+    require(case in ("install", "interrupt"), "NO_GRANT")
     # 빈 파일도 소비된 허가다. 기록과 디렉터리가 동기화된 뒤에만 응답한다.
     with (base / "spent").open("x") as marker:
         marker.write(digest + "\n")
@@ -70,7 +71,7 @@ DENIALS = {
     "wrong-board": "MISMATCH_BOARD", "wrong-cpu": "MISMATCH_CPU", "wrong-nic": "MISMATCH_NIC",
     "wrong-model": "MISMATCH_MODEL", "wrong-disk": "MISMATCH_SERIAL", "wrong-size": "MISMATCH_SIZE",
     "extra": "DISK_COUNT", "existing": "NO_GRANT", "missing": "NO_GRANT",
-    "replay": "NO_GRANT", "reuse": "DISK_USED",
+    "replay": "NO_GRANT", "reuse": "DISK_USED", "changed": "NO_GRANT",
 }
 CASES = ("install", "interrupt", *DENIALS)
 
@@ -241,7 +242,13 @@ def serve(monitor, listener, folder, target, digest, case, confirm):
         try:
             if case in nvme.PAUSED:
                 monitor.checkpoint(folder / (case + ".trace"), "before")
-            confirm()
+            try:
+                confirm()
+            except Invalid as exc:
+                if case == "changed" and str(exc) == "INPUT_CHANGED":
+                    with (folder / "changed.reason").open("xb") as proof:
+                        proof.write(b"INPUT_CHANGED\n")
+                raise
             if case == "install":
                 counts = monitor.snapshot(case)
                 with (folder / "install.before-grant.json").open("x") as proof:
@@ -250,7 +257,7 @@ def serve(monitor, listener, folder, target, digest, case, confirm):
                     os.fsync(proof.fileno())
                 idle(counts, case)
                 verify_pregrant(folder)
-            response = grant(folder, target, digest, message)
+            response = grant(folder, target, digest, message, case=case)
         except (OSError, ValueError):
             conn.sendall(b"DENY\n")
             return False
@@ -287,9 +294,11 @@ def installation_change(before, after):
     require(old[:2] == new[:2] and old[2] == 0 < new[2] and old[-1] != new[-1], "POST_INSTALL")
 
 
-def check_space(root, *, replica=False, extra=0):
-    # 기존 설치본의 macOS 복제는 아래의 원자적 복제만 쓴다. 새 설치와 일반 복사는 여유를 더 둔다.
-    reserve = 8 if replica and sys.platform == "darwin" else 16
+def check_space(root, *, replica=False, extra=0, case="install"):
+    require(case in CASES, "CASE")
+    # 설치 응답을 전송할 수 없는 거부 시험과 macOS 원자적 복제만 작은 예비량을 쓴다.
+    limited = replica or case == "interrupt" or case in DENIALS
+    reserve = 8 if limited and sys.platform == "darwin" else 16
     require(shutil.disk_usage(root).free >= reserve * 1024**3 + extra, "SPACE")
 
 
@@ -355,12 +364,13 @@ def run(prepared, firmware, node, release, sha256, case):
     # 뒤의 배타적 mkdir은 이 검사와 실제 생성 사이의 경합도 막는다.
     if case == "install" and os.path.lexists(root / "run-install"):
         raise FileExistsError
-    check_space(root, replica=case == "reuse")
+    check_space(root, case=case)
     folder = provision(root, external_root(firmware), target, case)
     if case == "reuse":
         copy_installed(root, folder, record["manifest"])
         require((folder / "blank.raw").stat().st_size == target["size"], "POST_INSTALL")
     before = snapshot(folder)
+    check_space(root, case=case)
     def confirm():
         recheck(root, record, node, release, sha256)
 

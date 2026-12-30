@@ -294,3 +294,62 @@ class Host(unittest.TestCase):
 
     def test_interrupt_stays_paused_until_exit_without_a_reply(self):
         self.delayed("interrupt")
+
+    def test_rejection_cannot_spend_a_valid_grant_even_given_an_empty_disk(self):
+        for case in lab.DENIALS:
+            folder = self.root / ("rejected-" + case)
+            folder.mkdir()
+            lab.new_disk(folder, self.target)
+            with self.subTest(case=case), self.assertRaisesRegex(Invalid, "^NO_GRANT$"):
+                lab.grant(folder, self.target, self.digest,
+                          {"hardware": self.target, "manifest": self.digest}, case=case)
+            self.assertFalse((folder / "spent").exists())
+
+    def test_normal_space_reserve_is_not_relaxed_for_an_installation(self):
+        with patch.object(lab.sys, "platform", "darwin"), \
+             patch.object(lab.shutil, "disk_usage") as usage:
+            usage.return_value.free = 8*1024**3
+            for case in ("interrupt", *lab.DENIALS):
+                with self.subTest(case=case):
+                    lab.check_space(self.root, case=case)
+            for case in ("install", "other", None):
+                with self.assertRaises(Invalid):
+                    lab.check_space(self.root, case=case)
+            usage.return_value.free -= 1
+            for case in lab.CASES:
+                with self.assertRaises(Invalid):
+                    lab.check_space(self.root, case=case)
+        with patch.object(lab.sys, "platform", "linux"), \
+             patch.object(lab.shutil, "disk_usage") as usage:
+            usage.return_value.free = 16*1024**3-1
+            for case in lab.CASES:
+                with self.assertRaises(Invalid):
+                    lab.check_space(self.root, case=case)
+
+    def input_trial(self, cause):
+        self.assertIn("changed", lab.DENIALS)
+        folder = self.root / "run-changed"
+        folder.mkdir()
+        lab.new_disk(folder, self.target)
+        qmp = Mock()
+        qmp.state.return_value = "paused"
+        confirm = Mock(side_effect=cause)
+        allowed = lab.serve(qmp, self.listener, folder, self.target, self.digest, "changed", confirm)
+        self.assertFalse(allowed)
+        self.assertEqual(self.client.recv(128), b"DENY\n")
+        self.assertFalse((folder / "spent").exists())
+        confirm.assert_called_once_with()
+        qmp.checkpoint.assert_called_once_with(folder / "changed.trace", "before")
+        return folder
+
+    def test_changed_evidence_requires_the_specific_input_error(self):
+        folder = self.input_trial(Invalid("INPUT_CHANGED"))
+        self.assertEqual((folder / "changed.reason").read_bytes(), b"INPUT_CHANGED\n")
+
+    def test_clean_input_in_a_negative_test_never_permits_an_install(self):
+        folder = self.input_trial(None)
+        self.assertFalse((folder / "changed.reason").exists())
+
+    def test_an_unrelated_failure_is_not_the_input_change_test(self):
+        folder = self.input_trial(Invalid("PLAN"))
+        self.assertFalse((folder / "changed.reason").exists())
