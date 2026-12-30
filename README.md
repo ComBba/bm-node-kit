@@ -53,3 +53,5 @@ python3 -B -m bmkit plan --local "$PRIVATE_INVENTORY"
 |WAIT|DHCP 또는 인증 대기|2|
 
 [조립과 배선](docs/assembly.md) · [마일스톤과 복구](docs/roadmap.md) · [진행 기록](STATUS.md) · [작업 규칙](AGENTS.md)
+
+[공개 전 확인과 CI](docs/publish.md) · 보호 검사 이름은 `bm-node-kit-verify`다.
