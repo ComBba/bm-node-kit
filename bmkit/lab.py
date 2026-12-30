@@ -417,7 +417,7 @@ def run(prepared, firmware, node, release, sha256, case):
             with (folder / "blank.raw").open("rb") as f:
                 f.seek(-1, os.SEEK_END)
                 require(f.read() == b"x", "DATA")
-    print(f"PASS {case}", flush=True)
+    print(f"PASS {case} QMP+bytes NVMe=NOT_RUN", flush=True)
 
 
 def main():

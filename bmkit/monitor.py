@@ -8,6 +8,7 @@ import time
 from .validation import require
 
 
+# QMP 원자료는 그대로 보존한다. NVMe DSM 해제와 Write Zeroes는 이 통계로 셀 수 없다.
 WRITES = ("wr_operations", "wr_bytes", "failed_wr_operations", "invalid_wr_operations",
           "unmap_operations", "unmap_bytes", "failed_unmap_operations", "invalid_unmap_operations")
 

@@ -51,6 +51,18 @@ class Report(unittest.TestCase):
              patch("subprocess.Popen", side_effect=AssertionError("NO_VM")):
             return self.report.review(self.root, case, self.digest, self.size)
 
+    def test_old_qmp_zeroes_and_intact_bytes_do_not_count_nvme_commands(self):
+        self.save("missing", self.denied, [self.zero]*2, [self.empty]*2)
+        self.save("install", self.installed, [self.zero, self.written],
+                  [self.empty, self.used], spent=True)
+        for case, disk in (("missing", self.empty), ("install", self.used)):
+            with self.subTest(case=case):
+                result = self.read(case, disk)
+                self.assertEqual(result["disks"]["target"]["unmap_operations"], 0)
+                self.assertEqual(result["nvme"], {"status": "NOT_RUN", "scope": "vm"})
+                self.assertNotIn("deallocate", result["nvme"])
+                self.assertNotIn("write_zeroes", result["nvme"])
+
     def test_install_requires_complete_boot_and_changed_bytes_without_printing_identity(self):
         folder = self.save("install", self.installed, [self.zero, self.written],
                            [self.empty, self.used], spent=True)

@@ -82,7 +82,7 @@ def review(root, case, digest, size):
                 and previous["blank.raw"][-1] == after["blank.raw"][-1], "COPY")
     require(snapshot(folder) == after, "CHANGED")
     return {"case": case, "reason": reason, "disks": counts, "unchanged": case != "install",
-            "rechecked": True, "physical": False}
+            "nvme": {"status": "NOT_RUN", "scope": "vm"}, "rechecked": True, "physical": False}
 
 
 def main():
