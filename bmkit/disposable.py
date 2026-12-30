@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import re
 import secrets
 import subprocess
+import sys
+import time
 
 from .validation import require
 
@@ -20,8 +22,18 @@ def matches(kind, identity):
     return sorted(set(result.decode("ascii").splitlines()))
 
 
-def cleanup(kind, identity, known):
+def cleanup(kind, identity, known, *, delayed=False):
     identifiers = matches(kind, identity)
+    if delayed:
+        # CLI의 응답 유실 뒤에도 데몬에서 생성 중일 수 있다. 정상 종료는 기다리지 않는다.
+        for _ in range(10):
+            if identifiers:
+                break
+            time.sleep(0.5)
+            identifiers = matches(kind, identity)
+        if not identifiers:
+            print(f"격리 자원 재확인 요청  docker {kind} ls --all --no-trunc"
+                  f" --filter label={LABEL}{identity}", file=sys.stderr)
     if not identifiers:
         return
     require(len(identifiers) == 1 and re.fullmatch(IDENTIFIER[kind], identifiers[0])
@@ -43,7 +55,10 @@ def reservation(kind):
     owner = Resource(secrets.token_hex(16))
     try:
         yield owner
-    finally:
+    except BaseException:
+        cleanup(kind, owner.identity, owner.identifier, delayed=True)
+        raise
+    else:
         cleanup(kind, owner.identity, owner.identifier)
 
 

@@ -70,7 +70,7 @@ def run_isolated(folder, image, arguments, *, stdout=None, timeout=1200):
             subprocess.run(command + arguments, check=True, timeout=timeout, stdout=stdout)
         finally:
             if cidfile.is_file():
-                owner.identifier = cidfile.read_text().strip()
+                owner.identifier = cidfile.read_text().strip() or None
 
 
 MINIMAL = [2238521344, "bfd64f8fa8ba45b7b5435940a1aaaccc493b04626e487dd41b390f9a9e3850fd"]
