@@ -101,6 +101,27 @@ class Publish(unittest.TestCase):
         self.commit()
         self.audit("PASS", "--history")
 
+    def test_only_complete_calls_are_safe(self):
+        for field, call in [("token", "new_token()"), ("secret", "os.getenv('input')"),
+                            ("DB_PASSWORD", "values.lookup(item)  # local"),
+                            ("secret", 're.compile(\n    r"sample(a)"\n)'),
+                            ("user_password", r"make_password()\n")]:
+            self.doc.write_text(field + " = " + call)
+            self.commit()
+            self.audit("PASS", "--history")
+
+    def test_long_single_line_scans_without_unbounded_restart(self):
+        for suffix, code in [("", "PASS"), ("@invalid.example", "PRIVATE"),
+                             ("@users.noreply.github.com", "PASS")]:
+            with self.subTest(code=code):
+                self.doc.write_text("a" * (250 * 1024) + suffix)
+                self.commit()
+                result = subprocess.run([sys.executable, "-B", str(TOOL)], cwd=self.path,
+                                        env=self.env, text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, int(code != "PASS"))
+                self.assertIn(code, result.stdout + result.stderr)
+                self.assertLess(len(result.stdout + result.stderr), 200)
+
     def test_allowlist_is_bound_to_each_commit_including_renames(self):
         listing = self.path / "PUBLIC.txt"
         moved = self.doc.rename(self.path / "old.md")
@@ -149,6 +170,8 @@ def sensitive_example(field, separator, value):
 
 
 for label, field, separator, value in [
+    ("unclosed", "password", "=", "SENTINEL(x"),
+    ("trailing", "api_key", "=", "SENTINEL()suffix"),
     ("hash", "password", ": ", "$6$SENTINEL$" + "a"*20),
     ("punctuation", "passwd", "=", "SENTINEL@!9"),
     ("token", "token", ": ", "SENTINEL:token:1"),

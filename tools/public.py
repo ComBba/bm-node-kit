@@ -12,13 +12,16 @@ from bmkit.validation import SECRET, Invalid, require
 PRIVATE = re.compile(
     r"/(?:Users|home)/[A-Za-z0-9_.-]+/|[A-Za-z]:\\Users\\|"
     r"\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b|"
-    r"[\w.+-]+@(?!users\.noreply\.github\.com\b|github\.com\b)[\w.-]+\.\w+"
+    r"(?<![\w.+-])[\w.+-]+@(?!users\.noreply\.github\.com\b|github\.com\b)[\w.-]+\.\w+"
 )
 ASSIGNMENT = re.compile(
     r"""(?ix)(?<![\w-])["']?(?:[a-z0-9]+[-_])*"""
     r"""(?:passw(?:or)?d|(?:access|refresh|api)?token|(?:api|auth|private)[-_]?key|(?:client)?secret|cookie)"""
     r"""["']?[ \t]*[:=][ \t]*"""
-    r"""(?:[rubf]{0,2}["'][^"'\r\n]+["']|(?![a-z_][\w.]*[ \t]*\()[^\s'"]{8,})"""
+    r"""(?:[rubf]{0,2}["'][^"'\r\n]+["']|"""
+    # 단일 행 호출 또는 여러 행의 문자열을 받는 호출이 실제로 닫혀야 한다.
+    r"""(?![a-z_][\w.]*[ \t]*\((?:[^()\r\n]*|(?:\r?\n[ \t]+r?"[^"\r\n]*")+\r?\n[ \t]*)"""
+    r"""\)[ \t]*(?=\Z|\\[rn]|[\r\n,#}\];'"]))[^\s'"]{8,})"""
 )
 CARRIER = re.compile(r"(?<![\d.])100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\d)")
 # 명시 목록 도입 전 두 트리만 별도로 고정한다. 새 커밋에서는 목록 생략 불가.
