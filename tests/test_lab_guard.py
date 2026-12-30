@@ -95,6 +95,8 @@ class Permit(unittest.TestCase):
                               self.message if request is None else request)
 
     def request_install(self, counters, *, state="paused"):
+        import contextlib
+        import io
         import json
         import socket
         from unittest.mock import Mock
@@ -108,8 +110,11 @@ class Permit(unittest.TestCase):
             client.sendall(json.dumps(self.message).encode() + b"\n")
             listener = Mock()
             listener.accept.return_value = (server, None)
-            result = self.lab.serve(monitor, listener, self.base, self.expected,
-                                    self.manifest, "install", lambda: None)
+            # 실제 QEMU 실행의 허가 표식과 합성 CI 출력을 구분한다.
+            with contextlib.redirect_stdout(io.StringIO()) as events:
+                result = self.lab.serve(monitor, listener, self.base, self.expected,
+                                        self.manifest, "install", lambda: None)
+            self.assertEqual(events.getvalue(), "BM_LAB_GRANTED\n" if result else "")
             return result, client.recv(128), monitor
 
     def test_grant_requires_persisted_zero_activity_after_pausing_the_guest(self):

@@ -1,0 +1,218 @@
+"""게스트의 설치 결정과 호스트의 실행 경로. 합성 자료와 전용 소켓만 사용한다."""
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from bmkit import lab, labguard, monitor, prepare
+from bmkit.validation import Invalid
+
+
+class Early(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.cd = self.root / "cdrom"
+        self.live = self.root / "autoinstall.yaml"
+        self.marker = self.root / "run/bm-lab-grant"
+        self.marker.parent.mkdir()
+        self.port = self.root / "dev/virtio-ports/org.bmkit.lab"
+        self.target = labguard.expected("node02")
+        self.origin = json.dumps(prepare.config("node02")).encode()
+        self.live.write_bytes(self.origin)
+        self.payload = self.cd / "bm/kit/item"
+        self.listing = self.cd / "bm/kit/files.sha256"
+        for name, data in (("autoinstall.yaml", self.origin), ("bm/labguard.py", b"guard"),
+                           ("bm/late.sh", b"script"), ("boot/grub/grub.cfg", b"menu"),
+                           ("bm/kit/item", b"sample")):
+            file = self.cd / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+        self.manifest(labguard.checksum(self.payload))
+        cmdline = self.root / "proc/cmdline"
+        cmdline.parent.mkdir()
+        boot = next(s for s in prepare.GRUB.splitlines() if s.strip().startswith("linux "))
+        cmdline.write_text(" ".join(boot.split()[2:]))
+        self.channel = Mock()
+        self.serial = []
+
+    def manifest(self, digest):
+        self.listing.write_text(digest + "  item\n")
+        path = self.cd / "bm/manifest.json"
+        path.unlink(missing_ok=True)
+        data = json.dumps(prepare.manifest(self.cd, "node02")).encode()
+        path.write_bytes(data)
+        self.digest = hashlib.sha256(data).hexdigest()
+
+    def invoke(self, *, mount="/dev/sr0 iso9660 ro", first=None, last=None):
+        self.channel.readline.return_value = f"ALLOW {self.digest}\n".encode()
+        original = Path.open
+
+        def paths(name):
+            p = Path(name)
+            return self.root / p.relative_to("/") if p.is_absolute() else p
+
+        def scoped(path, *args, **kwargs):
+            if path == self.port:
+                return contextlib.nullcontext(self.channel)
+            self.assertTrue(path.is_relative_to(self.root))
+            return original(path, *args, **kwargs)
+
+        with patch.object(labguard, "Path", paths), patch.object(Path, "open", scoped), \
+             patch.object(Path, "is_char_device", lambda p: p == self.port), \
+             patch.object(labguard, "command", return_value=mount), \
+             patch.object(labguard, "serial", self.serial.append), \
+             patch.object(labguard.signal, "alarm"), \
+             patch.object(labguard, "observe", side_effect=[first or self.target, last or self.target]):
+            labguard.early()
+
+    def refuse(self, reason, **kwargs):
+        with self.assertRaisesRegex(ValueError, "^" + reason + "$"):
+            self.invoke(**kwargs)
+        self.assertEqual(self.live.read_bytes(), self.origin)
+        self.assertFalse((self.root / "autoinstall.bm.pending").exists())
+        self.assertFalse(self.marker.exists())
+        self.assertNotIn("GRANT_CONSUMED", self.serial)
+
+    def test_read_only_boot_source_before_device_or_grant(self):
+        self.refuse("MEDIA_MOUNT", mount="/dev/sr0 iso9660 rw")
+        self.assertEqual(self.serial, [])
+        self.channel.write.assert_not_called()
+
+    def test_first_mismatch_never_sends_a_request(self):
+        self.refuse("MISMATCH_BOARD", first=self.target | {"board": "other"})
+        self.assertEqual(self.serial, [])
+        self.channel.write.assert_not_called()
+
+    def test_wrong_item_stops_before_a_request(self):
+        self.payload.write_bytes(b"changed")
+        self.refuse("PAYLOAD")
+        self.assertEqual(self.serial, ["PROBE_OK"])
+        self.channel.write.assert_not_called()
+
+    def test_invalid_listing_with_matching_manifest_still_blocks(self):
+        self.manifest("0"*64)
+        self.refuse("KIT_DIGEST")
+        self.assertEqual(self.serial, ["PROBE_OK"])
+        self.channel.write.assert_not_called()
+
+    def test_identity_changes_after_reply_leave_storage_and_marker_alone(self):
+        self.refuse("MISMATCH_NIC", last=self.target | {"nic": ["other"]})
+        self.assertEqual(self.serial, ["PROBE_OK", "PAYLOAD_OK"])
+        self.channel.write.assert_called_once()
+        self.channel.readline.assert_called_once()
+
+    def test_only_consume_after_two_matching_observations(self):
+        self.invoke()
+        self.channel.write.assert_called_once()
+        self.assertEqual(json.loads(self.channel.write.call_args.args[0]),
+                         {"hardware": self.target, "manifest": self.digest})
+        self.assertEqual(self.serial, ["PROBE_OK", "PAYLOAD_OK", "GRANT_CONSUMED"])
+        self.assertEqual(self.marker.read_text(), self.digest + "\n")
+        spec = json.loads(self.live.read_bytes())["autoinstall"]["storage"]["config"]
+        self.assertEqual(spec[0]["match"], {"serial": self.target["serial"]})
+
+
+class Host(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.folder = self.root / "run-missing"
+        self.folder.mkdir()
+        self.target = labguard.expected("node02")
+        self.digest = "d"*64
+        self.zero = {"target": dict.fromkeys(monitor.WRITES, 0)}
+        self.output = io.StringIO()
+        self.log = b"Secure boot enabled\nBM_STOP_NO_GRANT\nBM_INSTALL_ERROR\n"
+        self.client, self.server = socket.socketpair()
+        self.addCleanup(self.client.close)
+        self.addCleanup(self.server.close)
+        self.client.settimeout(2)
+        self.client.sendall(json.dumps({"hardware": self.target,
+                                        "manifest": self.digest}).encode() + b"\n")
+        self.listener = Mock()
+        self.listener.accept.return_value = self.server, None
+
+    def test_late_input_change_refuses_grant_before_consuming_it(self):
+        lab.new_disk(self.folder, self.target)
+        qmp = Mock()
+        qmp.state.return_value = "paused"
+        qmp.snapshot.return_value = self.zero
+        confirm = Mock(side_effect=Invalid("INPUT_CHANGED"))
+        with contextlib.redirect_stdout(self.output):
+            result = lab.serve(qmp, self.listener, self.folder, self.target, self.digest,
+                               "install", confirm)
+        self.assertFalse(result)
+        confirm.assert_called_once_with()
+        self.assertEqual(self.client.recv(128), b"DENY\n")
+        self.assertFalse((self.folder / "spent").exists())
+        self.assertFalse((self.folder / "install.before-grant.json").exists())
+        self.assertEqual(self.output.getvalue(), "")
+
+    def execute(self, *, writes=0, change=False):
+        disk = self.folder / "blank.raw"
+        disk.write_bytes(b"A")
+        info = disk.stat()
+        (self.root / "receipt.json").write_text(json.dumps({"manifest": self.digest}))
+        (self.folder / "missing.log").write_bytes(self.log)
+
+        def shutdown(*_):
+            if change:
+                disk.write_bytes(b"B")
+                os.utime(disk, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+        qmp = Mock()
+        qmp.state.return_value = "prelaunch"
+        qmp.snapshot.side_effect = [self.zero,
+                                    {"target": self.zero["target"] | {"wr_operations": writes}}]
+        probe = Mock()
+        probe.getsockname.return_value = ("127.0.0.1", 2222)
+        child = Mock()
+        child.wait.return_value = child.poll.return_value = 0
+        sockets = [contextlib.nullcontext(s) for s in (probe, self.listener)]
+        with patch.object(lab, "check_space"), patch.object(lab, "preflight", return_value=self.target), \
+             patch.object(lab, "confirm_metadata"), patch.object(lab, "provision", return_value=self.folder), \
+             patch.object(lab.socket, "socket", side_effect=sockets), \
+             patch.object(lab.subprocess, "Popen", return_value=contextlib.nullcontext(child)), \
+             patch.object(lab, "Monitor", return_value=qmp), \
+             patch.object(lab, "wait_for_shutdown", side_effect=shutdown), \
+             contextlib.redirect_stdout(self.output):
+            lab.run(self.root, self.root, "node02", self.target["release"], "a"*64, "missing")
+
+    def test_expected_denial_still_checks_zeroes_and_full_disk(self):
+        self.execute()
+        self.assertEqual(self.client.recv(128), b"DENY\n")
+        self.assertIn("PASS missing", self.output.getvalue())
+        self.assertFalse((self.folder / "spent").exists())
+        self.assertEqual(json.loads((self.folder / "missing.writes.json").read_bytes()),
+                         [self.zero, self.zero])
+        before, after = json.loads((self.folder / "missing.comparison.json").read_bytes())
+        self.assertEqual(before, after)
+
+    def test_qmp_write_fails_even_if_contents_match(self):
+        with self.assertRaisesRegex(Invalid, "^WRITES$"):
+            self.execute(writes=1)
+        self.assertNotIn("PASS", self.output.getvalue())
+
+    def test_secure_boot_is_mandatory_even_with_no_writes(self):
+        self.log = self.log.replace(b"Secure boot enabled\n", b"")
+        with self.assertRaisesRegex(Invalid, "^SECURE_BOOT$"):
+            self.execute()
+        self.assertNotIn("PASS", self.output.getvalue())
+
+    def test_byte_change_fails_even_with_zero_qmp_and_same_stat(self):
+        with self.assertRaisesRegex(Invalid, "^WROTE$"):
+            self.execute(change=True)
+        before, after = json.loads((self.folder / "missing.comparison.json").read_bytes())
+        self.assertEqual(before["blank.raw"][:-1], after["blank.raw"][:-1])
+        self.assertNotEqual(before["blank.raw"][-1], after["blank.raw"][-1])
+        self.assertNotIn("PASS", self.output.getvalue())

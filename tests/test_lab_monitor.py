@@ -16,7 +16,7 @@ class Monitor(unittest.TestCase):
             "invalid_wr_operations": 0, "unmap_operations": 0, "unmap_bytes": 0,
             "failed_unmap_operations": 0, "invalid_unmap_operations": 0, "rd_bytes": 4096}}
 
-    def test_no_write_or_discard_including_attempts(self):
+    def test_no_changes_to_raw_qmp_counters_including_failed_operations(self):
         expected = [self.row]
         self.monitor.compare(self.monitor.counters(expected, "missing"),
                              self.monitor.counters(expected, "missing"), "missing")

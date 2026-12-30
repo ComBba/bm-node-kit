@@ -53,6 +53,7 @@ tests/test_disposable.py
 tests/test_lab_check.py
 tests/test_lab_guard.py
 tests/test_lab_monitor.py
+tests/test_lab_paths.py
 tests/test_lab_report.py
 tests/test_media.py
 tests/test_plan.py
