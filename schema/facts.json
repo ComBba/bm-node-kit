@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "node": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+    },
+    "board": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+    },
+    "cpu": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+    },
+    "gpu_count": { "type": "integer", "minimum": 0, "maximum": 16 },
+    "nic": { "type": "boolean" },
+    "compatible": { "type": "boolean" },
+    "disks": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+          },
+          "serial": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$"
+          },
+          "bus": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+          },
+          "blank": { "type": "boolean" },
+          "bytes": { "type": "integer", "minimum": 1, "maximum": 1000000000000000 }
+        },
+        "required": [
+          "model",
+          "serial",
+          "bus",
+          "blank",
+          "bytes"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "approval": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "node": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+            },
+            "serial": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$"
+            },
+            "release": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+            }
+          },
+          "required": [
+            "node",
+            "serial",
+            "release"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "key_present": { "type": "boolean" },
+    "ssh_present": { "type": "boolean" },
+    "codex_present": { "type": "boolean" },
+    "bundle_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "medium_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "online": { "type": "boolean" },
+    "github": { "type": "boolean" },
+    "remote_release": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+    },
+    "remote_verified": { "type": "boolean" },
+    "local_release": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+    },
+    "local_verified": { "type": "boolean" },
+    "orca_cached": { "type": "boolean" },
+    "dhcp": { "type": "boolean" },
+    "authenticated": { "type": "boolean" }
+  },
+  "required": [
+    "node",
+    "board",
+    "cpu",
+    "gpu_count",
+    "nic",
+    "compatible",
+    "disks",
+    "approval",
+    "key_present",
+    "ssh_present",
+    "codex_present",
+    "bundle_sha256",
+    "medium_sha256",
+    "online",
+    "github",
+    "remote_release",
+    "remote_verified",
+    "local_release",
+    "local_verified",
+    "orca_cached",
+    "dhcp",
+    "authenticated"
+  ],
+  "additionalProperties": false
+}

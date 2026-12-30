@@ -1,0 +1,5 @@
+{
+  "target": "gfx1201",
+  "memory_gib": 32,
+  "connector": "16pin"
+}

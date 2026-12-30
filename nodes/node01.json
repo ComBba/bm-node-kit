@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "name": "node01",
+  "board": "proart-neo",
+  "cpu": "ryzen-9-9900x",
+  "gpu": "r9700",
+  "gpu_count": 2,
+  "memory_gib": 64,
+  "memory_modules": 2,
+  "system_disk": "990-evo-plus-2tb",
+  "roles": [
+    "worker",
+    "archive"
+  ],
+  "workers": [
+    "w01",
+    "w02"
+  ],
+  "release": "noble-r9700-v1"
+}

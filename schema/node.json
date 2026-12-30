@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": { "type": "integer", "const": 1 },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+    },
+    "board": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+    },
+    "cpu": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+    },
+    "gpu": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+    },
+    "gpu_count": { "type": "integer", "minimum": 1, "maximum": 2 },
+    "memory_gib": { "type": "integer", "const": 64 },
+    "memory_modules": { "type": "integer", "const": 2 },
+    "system_disk": { "type": "string", "const": "990-evo-plus-2tb" },
+    "roles": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+      },
+      "minItems": 1,
+      "maxItems": 3,
+      "uniqueItems": true
+    },
+    "workers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^w[0-9]{2}$"
+      },
+      "minItems": 1,
+      "maxItems": 2,
+      "uniqueItems": true
+    },
+    "release": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,55}$"
+    }
+  },
+  "required": [
+    "schema",
+    "name",
+    "board",
+    "cpu",
+    "gpu",
+    "gpu_count",
+    "memory_gib",
+    "memory_modules",
+    "system_disk",
+    "roles",
+    "workers",
+    "release"
+  ],
+  "additionalProperties": false
+}

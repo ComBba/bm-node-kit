@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "node01": {
+      "type": "object",
+      "properties": {
+        "ssd_serial": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$"
+        },
+        "usb_serial": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$"
+        },
+        "asset_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$"
+        },
+        "admin_fingerprint": {
+          "type": "string",
+          "pattern": "^SHA256:[a-zA-Z0-9+/]{43}$"
+        }
+      },
+      "required": [
+        "ssd_serial",
+        "usb_serial",
+        "asset_id",
+        "admin_fingerprint"
+      ],
+      "additionalProperties": false
+    },
+    "node02": {
+      "type": "object",
+      "properties": {
+        "ssd_serial": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$"
+        },
+        "usb_serial": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$"
+        },
+        "asset_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{3,63}$"
+        },
+        "admin_fingerprint": {
+          "type": "string",
+          "pattern": "^SHA256:[a-zA-Z0-9+/]{43}$"
+        }
+      },
+      "required": [
+        "ssd_serial",
+        "usb_serial",
+        "asset_id",
+        "admin_fingerprint"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "node01",
+    "node02"
+  ],
+  "additionalProperties": false
+}
