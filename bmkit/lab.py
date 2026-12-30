@@ -235,12 +235,12 @@ def serve(monitor, listener, folder, target, digest, case, confirm):
             return False
         # 쓰고 다시 버린 블록은 희소 파일 상태만으로는 알 수 없다.
         # 허가 소비 전까지의 계수와 재검사 결과를 같은 정지 구간에 묶는다.
-        if case == "install":
+        if case in nvme.PAUSED:
             monitor.call("stop")
             require(monitor.state() == "paused", "NOT_PAUSED")
         try:
-            if case == "install":
-                monitor.checkpoint(folder / "install.trace", "before")
+            if case in nvme.PAUSED:
+                monitor.checkpoint(folder / (case + ".trace"), "before")
             confirm()
             if case == "install":
                 counts = monitor.snapshot(case)
@@ -255,10 +255,9 @@ def serve(monitor, listener, folder, target, digest, case, confirm):
             conn.sendall(b"DENY\n")
             return False
         finally:
-            if case == "install":
+            if case in nvme.PAUSED and case != "interrupt":
                 monitor.call("cont")
         if case == "interrupt":
-            monitor.call("stop")
             return False
         require(case == "install", "UNEXPECTED_GRANT")
         conn.sendall(response)

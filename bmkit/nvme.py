@@ -17,8 +17,10 @@ CHECK = b"qmp_enter_query_name {}\n"
 CONTINUE = b"qmp_enter_cont {}\n"
 QUIT = b"qmp_enter_quit {}\n"
 START = (CHECK, CONTINUE)
+PAUSED = ("install", "existing", "replay", "interrupt")
 PHASES = {"complete": START + (CHECK, QUIT),
           "before": START + (CHECK,),
+          "interrupt": START + (CHECK, CHECK, QUIT),
           "install": START + (CHECK, CONTINUE, CHECK, QUIT)}
 NAMES = {0: "flush", 1: "write", 2: "read", 8: "write_zeroes", 9: "dsm"}
 COMMAND = re.compile(
@@ -50,7 +52,7 @@ def scan(data, *, phase="complete"):
             if line == CHECK and boundary:
                 require(identified and counts["read"] and not writes and not attributes
                         and not ranges, "TRACE_INCOMPLETE")
-                if boundary == 2 and phase in ("before", "install"):
+                if boundary == 2 and phase != "complete":
                     quiet(counts)
             boundary += 1
             continue
@@ -106,7 +108,8 @@ def check_marker(path, phase):
 
 def summary(folder, case, digest):
     raw = evidence(folder / (case + ".trace"), 256*1024**2)
-    counts = scan(raw, phase="install" if case == "install" else "complete")
+    phase = "install" if case in PAUSED else "complete"
+    counts = scan(raw, phase="interrupt" if case == "interrupt" else phase)
     if case != "install":
         quiet(counts)
     else:

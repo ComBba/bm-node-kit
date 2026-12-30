@@ -246,3 +246,51 @@ class Host(unittest.TestCase):
         self.assertEqual(before["blank.raw"][:-1], after["blank.raw"][:-1])
         self.assertNotEqual(before["blank.raw"][-1], after["blank.raw"][-1])
         self.assertNotIn("PASS", self.output.getvalue())
+
+    def delayed(self, case):
+        folder = self.root / ("run-interrupt" if case == "replay" else "run-" + case)
+        folder.mkdir()
+        disk = lab.new_disk(folder, self.target)
+        if case == "existing":
+            with disk.open("r+b") as f:
+                f.seek(-1, os.SEEK_END)
+                f.write(b"x")
+        if case == "replay":
+            (folder / "spent").write_text(self.digest + "\n")
+        clock = {"paused": False, "guest": 0}
+        qmp = Mock()
+        qmp.state.side_effect = lambda: "paused" if clock["paused"] else "running"
+
+        def operation(name):
+            self.assertIn(name, ("stop", "cont"))
+            clock["paused"] = name == "stop"
+
+        def wait():
+            if not clock["paused"]:
+                clock["guest"] += 61
+            self.assertLess(clock["guest"], 60, "guest timer expired during host verification")
+
+        qmp.call.side_effect = operation
+        confirmed = Mock(side_effect=wait)
+        allowed = lab.serve(qmp, self.listener, folder, self.target, self.digest, case, confirmed)
+        confirmed.assert_called_once_with()
+        qmp.checkpoint.assert_called_once_with(folder / (case + ".trace"), "before")
+        self.assertFalse(allowed)
+        self.assertEqual(clock["paused"], case == "interrupt")
+        self.assertEqual(self.client.recv(128), b"" if case == "interrupt" else b"DENY\n")
+        if case == "existing":
+            self.assertFalse((folder / "spent").exists())
+            with disk.open("rb") as f:
+                f.seek(-1, os.SEEK_END)
+                self.assertEqual(f.read(), b"x")
+        else:
+            self.assertEqual((folder / "spent").read_text(), self.digest + "\n")
+
+    def test_existing_stays_paused_for_slow_input_verification(self):
+        self.delayed("existing")
+
+    def test_replay_stays_paused_for_slow_input_verification(self):
+        self.delayed("replay")
+
+    def test_interrupt_stays_paused_until_exit_without_a_reply(self):
+        self.delayed("interrupt")

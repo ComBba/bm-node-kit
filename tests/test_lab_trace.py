@@ -238,3 +238,18 @@ class Evidence(unittest.TestCase):
                 self.check()
             path.unlink()
             other.rename(path)
+
+    def test_paused_denials_require_both_boundaries_and_refuse_late_writes(self):
+        for case in ("existing", "replay", "interrupt"):
+            for suffix in ("log", "writes.json", "comparison.json"):
+                (self.folder / f"{case}.{suffix}").write_bytes(b"proof")
+            trace = self.folder / (case + ".trace")
+            trace.write_bytes(START + END)
+            with self.assertRaises(Invalid):
+                nvme.finish(self.folder, case, self.digest)
+            resume = b"" if case == "interrupt" else CONT
+            trace.write_bytes(START + CHECK + resume + ZERO + END)
+            with self.assertRaises(Invalid):
+                nvme.finish(self.folder, case, self.digest)
+            trace.write_bytes(START + CHECK + resume + END)
+            self.assertEqual(nvme.finish(self.folder, case, self.digest)["write_zeroes"], 0)
