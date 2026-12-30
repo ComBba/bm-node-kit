@@ -353,3 +353,39 @@ class Host(unittest.TestCase):
     def test_an_unrelated_failure_is_not_the_input_change_test(self):
         folder = self.input_trial(Invalid("PLAN"))
         self.assertFalse((folder / "changed.reason").exists())
+
+    def test_second_reuse_trial_accepts_only_a_separate_matching_prepared_folder(self):
+        other = self.root / "separate"
+        other.mkdir()
+        (other / "receipt.json").write_text("{}")
+        output = self.root / "output"
+        output.mkdir()
+        link = self.root / "alias"
+        link.symlink_to(other)
+        args = (output, "reuse", {}, "node02", self.target["release"], self.digest)
+        with patch.object(lab, "preflight") as verify, patch.object(lab, "confirm_metadata") as menu:
+            for case in set(lab.CASES) - {"reuse"}:
+                with self.subTest(case=case), self.assertRaises(Invalid):
+                    lab.installed_source(other, output, case, *args[2:])
+            for wrong in (output, self.root, link, output / ".." / "separate" / "receipt.json"):
+                with self.subTest(name=wrong.name), self.assertRaises(Invalid):
+                    lab.installed_source(wrong, *args)
+            verify.assert_not_called()
+            self.assertEqual(lab.installed_source(other, *args), other)
+            verify.assert_called_once_with(other, *args[2:])
+            menu.assert_called_once_with(other, {})
+            (other / "receipt.json").write_text('{"plan":"mismatch"}')
+            with self.assertRaisesRegex(Invalid, "INPUT_CHANGED"):
+                lab.installed_source(other, *args)
+            self.assertEqual(verify.call_count, 1)
+
+    def test_foreign_source_is_never_allowed_for_install(self):
+        (self.root / "receipt.json").write_text("{}")
+        src = self.root / "other"
+        src.mkdir()
+        with patch.object(lab, "preflight", return_value=self.target), \
+             patch.object(lab, "confirm_metadata"), patch.object(lab, "provision") as create:
+            with self.assertRaises(Invalid):
+                lab.run(self.root, self.root, "node02", self.target["release"], self.digest,
+                        "install", installed=src)
+            create.assert_not_called()

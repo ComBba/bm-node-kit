@@ -529,6 +529,15 @@ class Launch(unittest.TestCase):
             with self.assertRaises((ValueError, FileExistsError)):
                 self.lab.copy_installed(root, destination, digest)
             self.assertEqual(copied.read_bytes(), b"disposable")
+            isolated = root / "trial"
+            dst = isolated / "run-reuse"
+            dst.mkdir(parents=True)
+            with patch.object(self.lab, "check_space"):
+                self.lab.copy_installed(isolated, dst, digest, installed=root)
+            self.assertEqual((dst / "blank.raw").read_bytes(), original.read_bytes())
+            self.assertFalse((dst / "blank.raw").samefile(original))
+            self.assertEqual(copied.read_bytes(), b"disposable")
+            self.assertFalse((dst / "created").exists())
 
     def test_preflight_must_compare_receipt_to_iso_manifest_and_efi(self):
         from unittest.mock import patch

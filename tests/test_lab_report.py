@@ -198,6 +198,15 @@ class Report(unittest.TestCase):
         reason = self.denied.replace(b"NO_GRANT", b"DISK_USED")
         self.save("reuse", reason, [self.zero]*2, [clone]*2)
         self.assertEqual(self.read("reuse", clone)["reason"], "DISK_USED")
+        saved = self.root / "archive"
+        saved.mkdir()
+        (self.root / "run-install").rename(saved / "run-install")
+        with patch.object(self.report, "snapshot", side_effect=[self.used, clone]):
+            verified = self.report.review(self.root, "reuse", self.digest, self.size, installed=saved)
+            self.assertEqual(verified["reason"], "DISK_USED")
+        with patch.object(self.report, "snapshot", return_value=clone), self.assertRaises(Invalid):
+            self.report.review(self.root, "reuse", self.digest, self.size, installed=saved)
+        (saved / "run-install").rename(self.root / "run-install")
         for index, value in [(0, self.used["blank.raw"][0]), (4, "0"*64)]:
             bad = copy.deepcopy(clone)
             bad["blank.raw"][index] = value

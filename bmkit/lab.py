@@ -330,9 +330,21 @@ def copy_disk(source, disk):
     check_space(disk.parent, replica=True)
 
 
-def copy_installed(root, destination, digest):
+def installed_source(installed, root, case, record, node, release, sha256):
+    if installed is None:
+        return None
+    require(case == "reuse", "REUSE")
+    source = external_root(installed)
+    require(not any(p.samefile(source) for p in (root, *root.parents))
+            and not any(p.samefile(root) for p in source.parents), "REUSE")
+    recheck(source, record, node, release, sha256)
+    confirm_metadata(source, record)
+    return source
+
+
+def copy_installed(root, destination, digest, *, installed=None):
     # 종료 후 기록과 다시 맞춘 설치본의 별도 사본만 쓴다. 허가용 created 표식은 만들지 않는다.
-    folder = root / "run-install"
+    folder = (installed or root) / "run-install"
     source = folder / "blank.raw"
     disk = destination / "blank.raw"
     require(folder.resolve() == folder and destination.resolve() == destination and
@@ -355,11 +367,12 @@ def copy_installed(root, destination, digest):
             == recorded["blank.raw"][-1], "COPY")
 
 
-def run(prepared, firmware, node, release, sha256, case):
+def run(prepared, firmware, node, release, sha256, case, installed=None):
     root = external_root(prepared)
     record = load(root / "receipt.json", outside=True)
     target = preflight(root, record, node, release, sha256)
     confirm_metadata(root, record)
+    source = installed_source(installed, root, case, record, node, release, sha256)
     # 설치로 가용 공간이 줄어든 경우에도 기존 결과를 먼저 구분한다.
     # 뒤의 배타적 mkdir은 이 검사와 실제 생성 사이의 경합도 막는다.
     if case == "install" and os.path.lexists(root / "run-install"):
@@ -367,7 +380,7 @@ def run(prepared, firmware, node, release, sha256, case):
     check_space(root, case=case)
     folder = provision(root, external_root(firmware), target, case)
     if case == "reuse":
-        copy_installed(root, folder, record["manifest"])
+        copy_installed(root, folder, record["manifest"], installed=source)
         require((folder / "blank.raw").stat().st_size == target["size"], "POST_INSTALL")
     before = snapshot(folder)
     check_space(root, case=case)
@@ -442,6 +455,7 @@ def main():
     from .__main__ import Parser
     parser = Parser(allow_abbrev=False)
     parser.add_argument("--prepared", type=Path, required=True)
+    parser.add_argument("--installed", type=Path)
     parser.add_argument("--firmware", type=Path, required=True)
     parser.add_argument("--node", required=True)
     parser.add_argument("--release", required=True)

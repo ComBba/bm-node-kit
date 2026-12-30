@@ -8,7 +8,7 @@ import sys
 
 from . import nvme
 from .lab import (CASES, DENIALS, boot_order, confirm_metadata, denial, installation_change,
-                  preflight, snapshot, verify_pregrant)
+                  installed_source, preflight, snapshot, verify_pregrant)
 from .labcheck import evidence, serial_id
 from .monitor import compare
 from .supply import external_root
@@ -72,13 +72,16 @@ def recorded(root, case, digest, size):
     return folder, final, after, reason, nvme.review(folder, case, digest)
 
 
-def review(root, case, digest, size):
+def review(root, case, digest, size, *, installed=None):
+    require(installed is None or case == "reuse", "REUSE")
     folder, counts, after, reason, commands = recorded(root, case, digest, size)
     if case == "replay":
         _, _, previous, _, _ = recorded(root, "interrupt", digest, size)
         require(previous == after, "REPLAY")
     if case == "reuse":
-        _, _, previous, _, _ = recorded(root, "install", digest, size)
+        source, _, previous, _, _ = recorded(installed or root, "install", digest, size)
+        if installed is not None:
+            require(snapshot(source) == previous, "CHANGED")
         require(previous["blank.raw"][0] != after["blank.raw"][0]
                 and previous["blank.raw"][-1] == after["blank.raw"][-1], "COPY")
     require(snapshot(folder) == after, "CHANGED")
@@ -90,6 +93,7 @@ def main():
     from .__main__ import Parser
     parser = Parser(allow_abbrev=False)
     parser.add_argument("--prepared", required=True, type=Path)
+    parser.add_argument("--installed", type=Path)
     parser.add_argument("--case", choices=CASES, required=True)
     parser.add_argument("--node", choices=("node01", "node02"), required=True)
     parser.add_argument("--release", required=True)
@@ -100,7 +104,9 @@ def main():
         receipt = load(root / "receipt.json", outside=True)
         target = preflight(root, receipt, args.node, args.release, args.sha256)
         confirm_metadata(root, receipt)
-        result = review(root, args.case, receipt["manifest"], target["size"])
+        source = installed_source(args.installed, root, args.case, receipt,
+                                  args.node, args.release, args.sha256)
+        result = review(root, args.case, receipt["manifest"], target["size"], installed=source)
         print(json.dumps(result, sort_keys=True))
     except Invalid as exc:
         print(f"기록 대조 중단 [{exc}]", file=sys.stderr)
