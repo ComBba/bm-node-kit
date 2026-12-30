@@ -84,7 +84,7 @@ python3 -B -m bmkit.labcheck --prepared "$BM_OUT" --node node02 \
 | `extra`, `wrong-board`, `wrong-cpu`, `wrong-nic` |디스크 수, 보드, CPU 또는 유선 NIC가 다르면 해당 사유로 자동 정지|
 | `wrong-disk`, `wrong-size`, `wrong-model` |udev 전체 일련번호, 바이트 수 또는 모델 불일치로 자동 정지|
 |`existing`|서명이 없는 데이터 한 바이트도 보존|
-|`missing`|응답이 없어 저장장치 설정을 발급하지 않음|
+|`missing`|허가가 없는 관리 PC가 명시적으로 거부해 저장장치 설정을 발급하지 않음|
 |`interrupt` 다음 `replay`|응답 직전 중단 후 같은 빈 가상 디스크로 재부팅해도 허가 재사용 거부|
 |`reuse`|완료된 설치본과 동일한 별도 복사본을 설치 매체와 함께 부팅한다. 파티션을 감지해 저장장치 설정 전에 중단한다|
 |빌드 후 입력 변경|다른 노드·판본·공통 계획, 매체 값 또는 바이트 변경 시 VM 시작 전 거부|
@@ -94,5 +94,25 @@ python3 -B -m bmkit.labcheck --prepared "$BM_OUT" --node node02 \
 새 설치와 일반 시험에는 최소 16 GiB의 여유를 둔다. 별도 복사본은 만들기 전과 만든 뒤에 남은 공간을 다시 잰다. Linux에서는 파일 시스템이 복제를 지원하지 않을 때를 대비해 원본의 실제 할당량까지 더한 공간을 먼저 확보한다. macOS에서 완료한 가상 설치본을 복제할 때만 8 GiB의 예비 공간을 둔다. 한 시험의 가상 메모리는 5 GiB이고 설치 디스크 전체를 다시 쓰지 않는 조건이다. [Apple의 cp](https://github.com/apple-oss-distributions/file_cmds/blob/main/cp/cp.1)는 복제 미지원 시 일반 복사로 바뀔 수 있어 [fclonefileat](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/clonefile.2)를 직접 쓴다. 2026-12-31에 두 명령의 동작과 실제 복제본을 대조했다. 원본과 별도 inode를 만들 수 없으면 부팅하지 않는다. 예비 공간은 실행 중 필요한 전체 용량을 보장하지 않는다. 각 시험의 CPU·메모리와 호스트 공간을 따로 확인한다.
 
 결과는 시험 폴더에서만 확인한다. 거부 시험은 직렬 중단 표식과 각 디스크의 inode·논리 크기·할당량·수정 시각과 전체 내용의 SHA256을 모두 대조한다. 각 시험의 `*.comparison.json`은 이 순서로 기록한 전후 값이고 `*.writes.json`은 전후의 쓰기·폐기 계수다. 희소 디스크도 논리 크기 전체를 읽으므로 실제 할당량과 읽기 비용은 다르다. [QEMU 모니터](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html)는 자식 프로세스 전용 파이프만 쓴다. 첫 명령을 실행하기 전과 정지 시점에 `query-blockstats`로 각 가상 NVMe의 쓰기·폐기 횟수와 바이트, 실패·잘못된 요청 횟수를 확인한다. 거부 시험에서 어느 항목이나 변하면 실패다. 정상 설치에서는 실제 쓰기가 있어야 한다. 이미 설치를 시작한 디스크를 지우거나 재시도하지 않는다. 실패한 설치물은 정지해 두고 별도 폴더에 새 시험을 준비한다.
+
+### 종료한 시험의 재확인
+
+`labreport`는 외부 영수증, 별도로 보관한 승인 해시, ISO의 실제 바이트와 메뉴를 다시 읽는다. QEMU나 SSH를 시작하지 않는다. 저장한 직렬 기록, 일회성 소비 표식, 쓰기·폐기 계수와 전후 결과의 구조를 확인하고, 지정한 시험의 현재 가상 디스크 전체를 읽어 마지막 상태와 비교한다. 설치 중단, 다른 노드, 변경된 내용이나 불완전한 근거는 종료 2다. `interrupt`는 허가를 전달하기 전에 의도대로 정지하고 디스크가 비어 있어야 성공이다.
+
+```sh
+python3 -B -m bmkit.labreport --prepared "$BM_OUT" --node node02 \
+  --release noble-r9700-v1 --sha256 "$BM_CONFIRMED" --case extra
+```
+
+`--case`에 위 시험 이름이나 `install`을 지정한다. `replay`는 중단 직후와 같은 디스크인지, `reuse`는 완료본과 내용이 같고 별도 파일인지도 대조한다. 새 매체는 별도 디렉터리에서 검사한다. 기존 서명·승인 절차와 독립적으로 안전하게 보관한 원기록은 계속 필요하다. 이 명령은 디스크와 기록 전부가 함께 바뀐 상황에서 원기록의 진위를 증명하지 않는다.
+
+### 쓰기 시작 후 중단 시험
+
+이 시험은 위 `interrupt`보다 늦은 시점에 중단한다. 시점 조절은 시험 코드에서만 한다. 실물 디스크나 이미 운영 중인 설치본은 받지 않는다.
+
+1. 확인한 가상 매체와 영수증의 독립 사본을 새 전용 폴더에 두고 같은 매체 해시로 `lab.run`의 정상 설치를 시작한다. `wait_for_shutdown` 호출에만 시험용 콜백을 넣는다. 허가 성공을 확인한 뒤 가상 NVMe의 QMP `wr_bytes`가 처음 64 MiB를 넘을 때 게스트를 정지한다.
+2. 정지 시 직렬 기록에 `BM_GRANT_CONSUMED`가 한 번 있고 `BM_LATE_START`는 없어야 한다. QEMU 종료 후 계수와 디스크 전체 비교 기록을 남긴다. 미완료 설치가 `BOOT`로 거부되고 같은 폴더에서 설치를 시작할 수 없는지 확인한다.
+3. 중단 직후 디스크를 별도로 복제해 전체 SHA256을 대조한다. 허가 소비 표식, 원래 미완료 가상 디스크와 펌웨어 변수를 그대로 둔다. 같은 ISO로 `lab.qemu`의 `reuse` 부팅 순서를 적용한다. 호스트 응답과 통계는 `lab.serve`와 `Monitor`를 사용한다. 새 디스크나 새 허가를 제공하지 않는다.
+4. 최초 CPU 실행 전부터 자동 정지까지 쓰기·폐기 관련 계수 8개가 모두 0이어야 한다. `DISK_USED`와 설치 오류 표식, 추가 허가 없음, 저널 복구 표식 없음, 전후 전체 SHA256과 파일 정보 일치를 함께 요구한다. 실패했어도 디스크를 정리하거나 재설치하지 않는다.
 
 2026-12-31에 [Canonical 설치 설정](https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html), [Ubuntu Secure Boot](https://documentation.ubuntu.com/security/security-features/platform-protections/secure-boot/), [QEMU 실행 옵션](https://www.qemu.org/docs/master/system/invocation.html)과 원본의 ubuntu-desktop-bootstrap 24.04.5.1 구현을 대조했다. 실제 장비의 펌웨어, NVMe 일련번호와 배선은 별도 확인 대상이다.

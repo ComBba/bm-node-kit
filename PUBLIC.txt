@@ -13,6 +13,7 @@ bmkit/disposable.py
 bmkit/lab.py
 bmkit/labcheck.py
 bmkit/labguard.py
+bmkit/labreport.py
 bmkit/monitor.py
 bmkit/offline.py
 bmkit/plan.py
@@ -52,6 +53,7 @@ tests/test_disposable.py
 tests/test_lab_check.py
 tests/test_lab_guard.py
 tests/test_lab_monitor.py
+tests/test_lab_report.py
 tests/test_media.py
 tests/test_plan.py
 tests/test_publish.py
