@@ -16,7 +16,7 @@ import tempfile
 from .lab import boot_order, confirm_metadata, preflight, verify_pregrant
 from .offline import inputs
 from .supply import external_root, release_files
-from .validation import Invalid, load, require
+from .validation import Invalid, evidence, load, require
 
 HOST = "127.0.0.1"
 DEST = "bmlab@" + HOST
@@ -102,19 +102,6 @@ def client_identity(root, manifest):
     result = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", private],
                             stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=10)
     require(result.stdout.split()[:2] == data.split()[:2], "KEY_PAIR")
-
-
-def evidence(path, limit):
-    info = path.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
-            and 0 < info.st_size <= limit and path.resolve() == path, "PROVENANCE")
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(path, flags), "rb") as file:
-        current = os.fstat(file.fileno())
-        require(os.path.samestat(info, current) and current.st_nlink == 1, "PROVENANCE")
-        data = file.read(limit + 1)
-        require(len(data) == info.st_size, "PROVENANCE")
-        return data
 
 
 def connect(prepared, node, release, sha256):

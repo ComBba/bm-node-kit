@@ -63,6 +63,26 @@ class Report(unittest.TestCase):
                 self.assertNotIn("deallocate", result["nvme"])
                 self.assertNotIn("write_zeroes", result["nvme"])
 
+    def test_new_observation_has_vm_scope_and_partial_evidence_is_rejected(self):
+        from bmkit import nvme
+        folder = self.save("missing", self.denied, [self.zero]*2, [self.empty]*2)
+        path = folder / "missing.trace"
+        path.write_bytes(b"qmp_enter_query_name {}\nqmp_enter_cont {}\n"
+                         b"pci_nvme_identify_ctrl identify controller\n"
+                         b"pci_nvme_io_cmd cid 3 nsid 0x1 sqid 1 opc 0x2 opname 'NVME_NVM_CMD_READ'\n"
+                         b"qmp_enter_query_name {}\nqmp_enter_quit {}\n")
+        with self.assertRaises((Invalid, OSError)):
+            self.read("missing", self.empty)
+        nvme.finish(folder, "missing", self.digest)
+        result = self.read("missing", self.empty)
+        self.assertEqual(result["nvme"]["status"], "PASS")
+        self.assertEqual(result["nvme"]["scope"], "vm")
+        self.assertEqual(result["nvme"]["deallocate"], 0)
+        self.assertNotIn("deallocate", result["disks"]["target"])
+        path.unlink()
+        with self.assertRaises((Invalid, OSError)):
+            self.read("missing", self.empty)
+
     def test_install_requires_complete_boot_and_changed_bytes_without_printing_identity(self):
         folder = self.save("install", self.installed, [self.zero, self.written],
                            [self.empty, self.used], spent=True)
@@ -101,6 +121,25 @@ class Report(unittest.TestCase):
         self.save("replay", self.denied, [self.zero]*2, [other]*2)
         with self.assertRaises(Invalid):
             self.read("replay", other)
+
+    def test_replay_rechecks_interrupted_trace_if_present(self):
+        folder = self.save("interrupt", self.prefix, [self.zero]*2, [self.empty]*2, spent=True)
+        self.save("replay", self.denied, [self.zero]*2, [self.empty]*2)
+        (folder / "interrupt.trace").write_bytes(b"incomplete\n")
+        with self.assertRaises((Invalid, OSError)):
+            self.read("replay", self.empty)
+
+    def test_trace_missing_the_qmp_install_writes_is_incomplete(self):
+        from bmkit import nvme
+        folder = self.save("install", self.installed, [self.zero, self.written],
+                           [self.empty, self.used], spent=True)
+        (folder / "install.trace").write_bytes(nvme.CHECK + nvme.CONTINUE +
+            b"pci_nvme_identify_ctrl identify controller\n"
+            b"pci_nvme_io_cmd cid 2 nsid 0x1 sqid 1 opc 0x2 opname 'NVME_NVM_CMD_READ'\n" +
+            nvme.CHECK + nvme.CONTINUE + nvme.CHECK + nvme.QUIT)
+        with self.assertRaisesRegex(Invalid, "TRACE_WRITES"):
+            nvme.finish(folder, "install", self.digest)
+            self.read("install", self.used)
 
     def test_extra_requires_both_unchanged_disks_and_zero_attempts(self):
         both = self.empty | {"extra.raw": [11, 1024**3, 0, 112, "a"*64]}

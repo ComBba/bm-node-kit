@@ -5,6 +5,7 @@ import os
 import select
 import time
 
+from . import nvme
 from .validation import require
 
 
@@ -74,11 +75,18 @@ class Monitor:
         line, _, self.buffer = self.buffer.partition(b"\n")
         return json.loads(line)
 
-    def call(self, operation):
+    def call(self, operation, event=None):
         require(operation in {"qmp_capabilities", "query-blockstats", "query-status",
+                              "query-name", "query-version", "trace-event-get-state",
                               "stop", "cont", "system_powerdown", "quit"}, "OPERATION")
+        msg = {"execute": operation}
+        if operation == "trace-event-get-state":
+            require(event in nvme.EVENTS, "TRACE_EVENT")
+            msg["arguments"] = {"name": event}
+        else:
+            require(event is None, "OPERATION")
         self.index += 1
-        data = json.dumps({"execute": operation, "id": self.index}).encode() + b"\n"
+        data = json.dumps(msg | {"id": self.index}).encode() + b"\n"
         self.child.stdin.write(data)
         self.child.stdin.flush()
         end = time.monotonic() + 30
@@ -88,6 +96,17 @@ class Monitor:
                 continue
             require(row.get("id") == self.index and "return" in row, "QMP_REPLY")
             return row["return"]
+
+    def checkpoint(self, path, phase):
+        version = self.call("query-version")["qemu"]
+        require(version == {"major": 11, "minor": 1, "micro": 2}
+                and all(type(n) is int for n in version.values()), "TRACE_VERSION")
+        for event in nvme.EVENTS:
+            rows = self.call("trace-event-get-state", event)
+            require(rows == [{"name": event, "state": "enabled"}], "TRACE_DISABLED")
+        # 이 읽기 전용 호출의 실제 log 이벤트가 기록돼야 구간 경계가 성립한다.
+        self.call("query-name")
+        nvme.check_marker(path, phase)
 
     def state(self):
         return self.call("query-status")["status"]

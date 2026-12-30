@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 
+from . import nvme
 from .lab import (CASES, DENIALS, boot_order, confirm_metadata, denial, installation_change,
                   preflight, snapshot, verify_pregrant)
 from .labcheck import evidence, serial_id
@@ -68,21 +69,21 @@ def recorded(root, case, digest, size):
         else:
             denial(case, serial)
             reason = DENIALS[case]
-    return folder, final, after, reason
+    return folder, final, after, reason, nvme.review(folder, case, digest)
 
 
 def review(root, case, digest, size):
-    folder, counts, after, reason = recorded(root, case, digest, size)
+    folder, counts, after, reason, commands = recorded(root, case, digest, size)
     if case == "replay":
-        _, _, previous, _ = recorded(root, "interrupt", digest, size)
+        _, _, previous, _, _ = recorded(root, "interrupt", digest, size)
         require(previous == after, "REPLAY")
     if case == "reuse":
-        _, _, previous, _ = recorded(root, "install", digest, size)
+        _, _, previous, _, _ = recorded(root, "install", digest, size)
         require(previous["blank.raw"][0] != after["blank.raw"][0]
                 and previous["blank.raw"][-1] == after["blank.raw"][-1], "COPY")
     require(snapshot(folder) == after, "CHANGED")
     return {"case": case, "reason": reason, "disks": counts, "unchanged": case != "install",
-            "nvme": {"status": "NOT_RUN", "scope": "vm"}, "rechecked": True, "physical": False}
+            "nvme": commands, "rechecked": True, "physical": False}
 
 
 def main():

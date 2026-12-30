@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from bmkit import lab, labguard, monitor, prepare
+from bmkit import lab, labguard, monitor, nvme, prepare
 from bmkit.validation import Invalid
 
 
@@ -158,6 +158,20 @@ class Host(unittest.TestCase):
         self.assertFalse((self.folder / "install.before-grant.json").exists())
         self.assertEqual(self.output.getvalue(), "")
 
+    def test_no_grant_if_trace_is_incomplete_at_pause(self):
+        lab.new_disk(self.folder, self.target)
+        qmp = Mock()
+        qmp.state.return_value = "paused"
+        qmp.snapshot.return_value = self.zero
+        qmp.checkpoint.side_effect = Invalid("TRACE_INCOMPLETE")
+        with contextlib.redirect_stdout(self.output):
+            accepted = lab.serve(qmp, self.listener, self.folder, self.target, self.digest,
+                                 "install", lambda: None)
+        self.assertFalse(accepted)
+        self.assertEqual(self.client.recv(128), b"DENY\n")
+        self.assertFalse((self.folder / "spent").exists())
+        self.assertNotIn("GRANTED", self.output.getvalue())
+
     def execute(self, *, writes=0, change=False):
         disk = self.folder / "blank.raw"
         disk.write_bytes(b"A")
@@ -172,6 +186,18 @@ class Host(unittest.TestCase):
 
         qmp = Mock()
         qmp.state.return_value = "prelaunch"
+        def checkpoint(path, phase):
+            self.assertEqual(path, self.folder / "missing.trace")
+            with path.open("ab") as out:
+                if phase == "start":
+                    out.write(nvme.CHECK + nvme.CONTINUE)
+                else:
+                    self.assertEqual(phase, "end")
+                    out.write(b"pci_nvme_identify_ctrl identify controller\n"
+                              b"pci_nvme_io_cmd cid 2 nsid 0x1 sqid 1 opc 0x2 opname 'NVME_NVM_CMD_READ'\n")
+                    out.write(nvme.CHECK + nvme.QUIT)
+
+        qmp.checkpoint.side_effect = checkpoint
         qmp.snapshot.side_effect = [self.zero,
                                     {"target": self.zero["target"] | {"wr_operations": writes}}]
         probe = Mock()
@@ -182,16 +208,20 @@ class Host(unittest.TestCase):
         with patch.object(lab, "check_space"), patch.object(lab, "preflight", return_value=self.target), \
              patch.object(lab, "confirm_metadata"), patch.object(lab, "provision", return_value=self.folder), \
              patch.object(lab.socket, "socket", side_effect=sockets), \
-             patch.object(lab.subprocess, "Popen", return_value=contextlib.nullcontext(child)), \
+             patch.object(lab.subprocess, "Popen", return_value=contextlib.nullcontext(child)) as launch, \
              patch.object(lab, "Monitor", return_value=qmp), \
              patch.object(lab, "wait_for_shutdown", side_effect=shutdown), \
              contextlib.redirect_stdout(self.output):
             lab.run(self.root, self.root, "node02", self.target["release"], "a"*64, "missing")
+        args = launch.call_args.args[0]
+        self.assertEqual(args[-len(nvme.arguments()):], nvme.arguments())
 
     def test_expected_denial_still_checks_zeroes_and_full_disk(self):
         self.execute()
         self.assertEqual(self.client.recv(128), b"DENY\n")
         self.assertIn("PASS missing", self.output.getvalue())
+        self.assertIn("deallocate=0", self.output.getvalue())
+        self.assertEqual(nvme.review(self.folder, "missing", self.digest)["read"], 1)
         self.assertFalse((self.folder / "spent").exists())
         self.assertEqual(json.loads((self.folder / "missing.writes.json").read_bytes()),
                          [self.zero, self.zero])

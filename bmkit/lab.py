@@ -15,7 +15,7 @@ import stat
 import select
 import time
 
-from . import labguard
+from . import labguard, nvme
 from .monitor import Monitor, compare, idle, wait_for_shutdown
 from .validation import Invalid, load, require
 from .supply import check_blob, external_root
@@ -239,6 +239,8 @@ def serve(monitor, listener, folder, target, digest, case, confirm):
             monitor.call("stop")
             require(monitor.state() == "paused", "NOT_PAUSED")
         try:
+            if case == "install":
+                monitor.checkpoint(folder / "install.trace", "before")
             confirm()
             if case == "install":
                 counts = monitor.snapshot(case)
@@ -336,6 +338,7 @@ def copy_installed(root, destination, digest):
     verify_pregrant(folder)
     initial, final = load(folder / "install.writes.json", outside=True)
     compare(initial, final, "install")
+    nvme.review(folder, "install", digest)
     empty, recorded = load(folder / "install.comparison.json", outside=True)
     installation_change(empty, recorded)
     require(snapshot(folder) == recorded, "POST_INSTALL")
@@ -371,8 +374,9 @@ def run(prepared, firmware, node, release, sha256, case):
         control = tmp + "/gate.sock"
         listener.bind(control)
         listener.listen(1)
-        command = qemu(target, control, case, port)
-        with (folder / (case + ".stderr")).open("xb") as log:
+        command = qemu(target, control, case, port) + nvme.arguments()
+        trace = folder / (case + ".trace")
+        with trace.open("xb") as log:
             with subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=log) as child:
                 try:
@@ -380,6 +384,7 @@ def run(prepared, firmware, node, release, sha256, case):
                     require(monitor.state() == "prelaunch", "QMP_START")
                     initial = monitor.snapshot(case)
                     idle(initial, case)
+                    monitor.checkpoint(trace, "start")
                     monitor.call("cont")
                     allowed = serve(monitor, listener, folder, target, record["manifest"],
                                     case, confirm)
@@ -388,6 +393,7 @@ def run(prepared, firmware, node, release, sha256, case):
                     else:
                         wait_for_shutdown(monitor, folder, record["manifest"], allowed)
                     final = monitor.snapshot(case)
+                    monitor.checkpoint(trace, "end")
                     with (folder / (case + ".writes.json")).open("x") as stats:
                         json.dump([initial, final], stats)
                     monitor.call("quit")
@@ -399,6 +405,7 @@ def run(prepared, firmware, node, release, sha256, case):
     after = snapshot(folder)
     with (folder / (case + ".comparison.json")).open("x") as changes:
         json.dump([before, after], changes)
+    seen = nvme.finish(folder, case, record["manifest"])
     compare(initial, final, case)
     serial = (folder / (case + ".log")).read_bytes()
     require(b"Secure boot enabled" in serial, "SECURE_BOOT")
@@ -417,7 +424,9 @@ def run(prepared, firmware, node, release, sha256, case):
             with (folder / "blank.raw").open("rb") as f:
                 f.seek(-1, os.SEEK_END)
                 require(f.read() == b"x", "DATA")
-    print(f"PASS {case} QMP+bytes NVMe=NOT_RUN", flush=True)
+    print(f"PASS {case} QMP+bytes NVMe=vm dsm={seen['dsm']} deallocate={seen['deallocate']} "
+          f"ranges={seen['ranges']} write={seen['write']} write_zeroes={seen['write_zeroes']}",
+          flush=True)
 
 
 def main():

@@ -1,8 +1,12 @@
 """QEMU 11.1.2 log 백엔드의 합성 명령. 게스트나 실제 장치를 열지 않는다."""
 
+import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import Mock
 
-from bmkit import nvme
+from bmkit import monitor, nvme
 from bmkit.validation import Invalid
 
 
@@ -98,3 +102,139 @@ class Trace(unittest.TestCase):
                 nvme.scan(CHECK + a + CONT + ID + READ + END)
             with self.assertRaises(Invalid):
                 nvme.scan(START + CHECK + a + END[len(CHECK):])
+
+
+class Checkpoints(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.trace = Path(tmp.name).resolve() / "missing.trace"
+        self.qmp = object.__new__(monitor.Monitor)
+        self.qmp.call = Mock(side_effect=self.answer)
+        self.version = {"major": 11, "minor": 1, "micro": 2}
+        self.disabled = None
+        self.bad = "disabled"
+
+    def answer(self, operation, event=None):
+        if operation == "query-version":
+            return {"qemu": self.version}
+        if operation == "query-name":
+            return {}
+        if operation == "trace-event-get-state":
+            return [{"name": event, "state": self.bad if event == self.disabled else "enabled"}]
+        self.fail(operation)
+
+    def test_arguments_and_enabled_event_observation(self):
+        self.assertEqual(nvme.arguments()[:2], ["-msg", "timestamp=off"])
+        self.assertEqual(nvme.arguments()[2::2], ["-trace"]*8)
+        self.assertEqual(tuple(nvme.arguments()[3::2]), nvme.EVENTS)
+        self.trace.write_bytes(CHECK)
+        self.qmp.checkpoint(self.trace, "start")
+        self.trace.write_bytes(START + CHECK)
+        self.qmp.checkpoint(self.trace, "before")
+        self.qmp.checkpoint(self.trace, "end")
+        self.assertEqual(self.qmp.call.call_count, 3*(len(nvme.EVENTS)+2))
+
+    def test_each_unsupported_or_disabled_event_and_wrong_version_block(self):
+        self.trace.write_bytes(CHECK)
+        for event in nvme.EVENTS:
+            for state in ("disabled", "unavailable", None):
+                self.disabled, self.bad = event, state
+                with self.subTest(event=event, state=state), self.assertRaises(Invalid):
+                    self.qmp.checkpoint(self.trace, "start")
+        self.disabled = None
+        self.version["micro"] = 3
+        with self.assertRaisesRegex(Invalid, "TRACE_VERSION"):
+            self.qmp.checkpoint(self.trace, "start")
+
+    def test_log_backend_must_emit_real_markers_and_clean_prefix(self):
+        for phase, raw in (("start", START), ("before", START + END), ("end", START),
+                           ("before", START + ZERO + CHECK),
+                           ("before", START + DSM + AD + FIRST + SECOND + CHECK),
+                           ("mystery", CHECK)):
+            self.trace.write_bytes(raw)
+            with self.subTest(phase=phase), self.assertRaises(Invalid):
+                self.qmp.checkpoint(self.trace, phase)
+
+    def test_only_closed_read_operations_are_added(self):
+        qmp = object.__new__(monitor.Monitor)
+        qmp.child, qmp.index = Mock(), 0
+        qmp.read = Mock(return_value={"return": [], "id": 1})
+        qmp.call("trace-event-get-state", "pci_nvme_dsm")
+        msg = json.loads(qmp.child.stdin.write.call_args[0][0])
+        self.assertEqual(msg["arguments"], {"name": "pci_nvme_dsm"})
+        for op, event in (("trace-event-set-state", "pci_nvme_dsm"),
+                          ("trace-event-get-state", "*"), ("trace-event-get-state", None),
+                          ("query-version", "pci_nvme_dsm"), ("cont", "unexpected")):
+            with self.subTest(op=op), self.assertRaises(Invalid):
+                qmp.call(op, event)
+        qmp.child.stdin.write.assert_called_once()
+
+
+class Evidence(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name).resolve()
+        self.trace = self.folder / "missing.trace"
+        self.seal = self.folder / "missing.nvme.json"
+        self.digest = "a"*64
+        self.trace.write_bytes(START + END)
+        for name in ("missing.log", "missing.comparison.json", "missing.writes.json"):
+            (self.folder / name).write_bytes(b"original")
+
+    def check(self):
+        return nvme.review(self.folder, "missing", self.digest)
+
+    def test_authentic_summary_only_after_ordinary_data_and_trace_agree(self):
+        self.assertEqual(nvme.finish(self.folder, "missing", self.digest), nvme.scan(START + END))
+        self.assertEqual(self.check(), nvme.scan(START + END))
+        with self.assertRaises(FileExistsError):
+            nvme.finish(self.folder, "missing", self.digest)
+        with self.assertRaises(Invalid):
+            nvme.review(self.folder, "missing", "b"*64)
+        for path in self.folder.iterdir():
+            raw = path.read_bytes()
+            if path == self.trace:
+                path.write_bytes(START + READ + END)
+            else:
+                path.write_bytes(raw + b"changed")
+            with self.subTest(name=path.name), self.assertRaises((Invalid, ValueError)):
+                self.check()
+            path.write_bytes(raw)
+
+    def test_missing_partial_disabled_or_truncated_is_not_zero(self):
+        with self.assertRaises((Invalid, OSError)):
+            self.check()
+        nvme.finish(self.folder, "missing", self.digest)
+        self.trace.unlink()
+        with self.assertRaises((Invalid, OSError)):
+            self.check()
+        self.seal.unlink()
+        self.assertEqual(self.check(), {"status": "NOT_RUN", "scope": "vm"})
+        for raw in (b"", CHECK, START, (START + END)[:-1], START + DSM + AD + END):
+            self.trace.write_bytes(raw)
+            with self.assertRaises(Invalid):
+                nvme.finish(self.folder, "missing", self.digest)
+            self.assertFalse(self.seal.exists())
+
+    def test_requests_are_never_accepted_on_denials(self):
+        for data in (WRITE, ZERO, DSM + AD + FIRST + SECOND):
+            self.trace.write_bytes(START + data + END)
+            with self.assertRaisesRegex(Invalid, "NVME_ACTIVITY"):
+                nvme.finish(self.folder, "missing", self.digest)
+            self.assertFalse(self.seal.exists())
+
+    def test_links_on_trace_and_seal_do_not_count(self):
+        nvme.finish(self.folder, "missing", self.digest)
+        for path in (self.trace, self.seal):
+            other = self.folder / "retained"
+            other.hardlink_to(path)
+            with self.assertRaises(Invalid):
+                self.check()
+            path.unlink()
+            path.symlink_to(other)
+            with self.assertRaises(Invalid):
+                self.check()
+            path.unlink()
+            other.rename(path)

@@ -1,10 +1,13 @@
 """QEMU 11.1.2의 NVMe 명령과 해제 범위 관측. 전체 VM만 집계한다."""
 
 from collections import Counter
+import hashlib
 import io
+import json
+import os
 import re
 
-from .validation import require
+from .validation import evidence, load, require
 
 
 EVENTS = ("qmp_enter_query_name", "qmp_enter_cont", "qmp_enter_quit",
@@ -85,3 +88,54 @@ def scan(data, *, phase="complete"):
             counts["ranges"] += 1
     require(boundary == len(markers), "TRACE_INCOMPLETE")
     return {"status": "PASS", "scope": "vm", **counts}
+
+
+def arguments():
+    return ["-msg", "timestamp=off"] + [v for name in EVENTS for v in ("-trace", name)]
+
+
+def check_marker(path, phase):
+    data = evidence(path, 256*1024**2)
+    if phase == "start":
+        require(data == CHECK, "TRACE_START")
+    elif phase == "before":
+        scan(data, phase="before")
+    else:
+        require(phase == "end" and data.endswith(CHECK), "TRACE_END")
+
+
+def summary(folder, case, digest):
+    raw = evidence(folder / (case + ".trace"), 256*1024**2)
+    counts = scan(raw, phase="install" if case == "install" else "complete")
+    if case != "install":
+        quiet(counts)
+    else:
+        _, final = load(folder / "install.writes.json", outside=True)
+        require(counts["write"] == final["target"]["wr_operations"], "TRACE_WRITES")
+    record = {"case": case, "manifest": digest, "qemu": "11.1.2",
+              "events": EVENTS, "trace": hashlib.sha256(raw).hexdigest()}
+    sources = ["log", "comparison.json", "writes.json"]
+    if case == "install" and os.path.lexists(folder / "install.before-grant.json"):
+        sources.append("before-grant.json")
+    for suffix in sources:
+        data = evidence(folder / (case + "." + suffix), 16*1024**2)
+        record[suffix] = hashlib.sha256(data).hexdigest()
+    return counts, (json.dumps(record, sort_keys=True) + "\n").encode("ascii")
+
+
+def finish(folder, case, digest):
+    counts, record = summary(folder, case, digest)
+    with (folder / (case + ".nvme.json")).open("xb") as out:
+        out.write(record)
+        out.flush()
+        os.fsync(out.fileno())
+    return counts
+
+
+def review(folder, case, digest):
+    proof = folder / (case + ".nvme.json")
+    if not os.path.lexists(proof) and not os.path.lexists(folder / (case + ".trace")):
+        return {"status": "NOT_RUN", "scope": "vm"}
+    counts, expected = summary(folder, case, digest)
+    require(evidence(proof, 4096) == expected, "TRACE_RECORD")
+    return counts

@@ -126,7 +126,9 @@ class Permit(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual(reply, b"ALLOW " + self.manifest.encode() + b"\n")
         self.assertEqual(monitor.method_calls,
-                         [call.call("stop"), call.state(), call.snapshot("install"), call.call("cont")])
+                         [call.call("stop"), call.state(),
+                          call.checkpoint(self.base / "install.trace", "before"),
+                          call.snapshot("install"), call.call("cont")])
         self.assertEqual(json.loads((self.base/"install.before-grant.json").read_bytes()), zero)
         self.assertTrue((self.base / "spent").is_file())
 
