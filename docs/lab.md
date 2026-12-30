@@ -104,7 +104,7 @@ python3 -B -m bmkit.labcheck --prepared "$BM_OUT" --node node02 \
 
 QEMU 11.1.2의 `query-blockstats`에서 `unmap_*` 값은 NVMe DSM의 해제 요청을 세지 않는다. 이력에 남긴 수치는 QMP 원계수다. `abd3682`까지의 모든 가상 시험에서 DSM 해제와 Write Zeroes는 NOT_RUN이다. 이 범위의 0건 판정은 일반 쓰기에만 해당한다. 이전 기록에 추적 결과를 소급하지 않는다.
 
-2026-12-31에 QEMU 11.1.2의 [NVMe 명령 처리](https://github.com/qemu/qemu/blob/v11.1.2/hw/nvme/ctrl.c#L2447-L2527), [추적 정의](https://github.com/qemu/qemu/blob/v11.1.2/hw/nvme/trace-events#L51-L53), [블록 요청 처리](https://github.com/qemu/qemu/blob/v11.1.2/block/io.c#L2969-L2977), [추적 안내](https://www.qemu.org/docs/master/devel/tracing.html)를 대조했다. NVMe의 `nvme_dsm_cb`는 `BLOCK_ACCT_UNMAP`을 증가시키지 않고 블록 계층을 호출한다. 기본 드라이브에서 `BDRV_O_UNMAP`이 꺼져 있으면 블록 계층도 파일 변경 없이 반환할 수 있다. 전후 바이트가 같아도 해제 명령 부재를 추론할 수 없다. 이전 `labreport`의 디스크별 값은 그대로 보존하며, 별도 추적이 없으면 새 보고서는 `nvme.status=NOT_RUN`만 표시하고 해제 횟수를 채우지 않는다.
+2026-12-31에 QEMU 11.1.2의 [NVMe 명령 처리](https://github.com/qemu/qemu/blob/4fc49f46dc95d4a27de2509e7fceb2931e91faeb/hw/nvme/ctrl.c#L2605-L2693), [추적 정의](https://github.com/qemu/qemu/blob/4fc49f46dc95d4a27de2509e7fceb2931e91faeb/hw/nvme/trace-events#L52-L54), [블록 요청 처리](https://github.com/qemu/qemu/blob/4fc49f46dc95d4a27de2509e7fceb2931e91faeb/block/io.c#L3155-L3183), [추적 안내](https://www.qemu.org/docs/master/devel/tracing.html)를 대조했다. NVMe의 `nvme_dsm_cb`는 `BLOCK_ACCT_UNMAP`을 증가시키지 않고 블록 계층을 호출한다. 기본 드라이브에서 `BDRV_O_UNMAP`이 꺼져 있으면 블록 계층도 파일 변경 없이 반환할 수 있다. 전후 바이트가 같아도 해제 명령 부재를 추론할 수 없다. 이전 `labreport`의 디스크별 값은 그대로 보존하며, 별도 추적이 없으면 새 보고서는 `nvme.status=NOT_RUN`만 표시하고 해제 횟수를 채우지 않는다.
 
 결과는 시험 폴더에서만 확인한다. 거부 시험은 직렬 중단 표식과 각 디스크의 inode·논리 크기·할당량·수정 시각과 전체 내용의 SHA256을 모두 대조한다. 각 시험의 `*.comparison.json`은 이 순서로 기록한 전후 값이고 `*.writes.json`은 전후의 일반 쓰기·QMP unmap 계수다. 희소 디스크도 논리 크기 전체를 읽으므로 실제 할당량과 읽기 비용은 다르다. [QEMU 모니터](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html)는 자식 프로세스 전용 파이프만 쓴다. 첫 명령을 실행하기 전과 정지 시점에 `query-blockstats`로 각 가상 NVMe의 일반 쓰기·QMP unmap 횟수와 바이트, 실패·잘못된 요청 횟수를 확인한다. 거부 시험에서 어느 항목이나 변하면 실패다. 정상 설치에서는 실제 쓰기가 있어야 한다. 이미 설치를 시작한 디스크를 지우거나 재시도하지 않는다. 실패한 설치물은 정지해 두고 별도 폴더에 새 시험을 준비한다.
 
@@ -187,7 +187,11 @@ python3 -B -m bmkit.labreport --prepared "$BM_OUT" --node node02 \
   --release noble-r9700-v1 --sha256 "$BM_CONFIRMED" --case extra
 ```
 
-`--case`에 위 시험 이름이나 `install`을 지정한다. `replay`는 중단 직후와 같은 디스크인지, `reuse`는 완료본과 내용이 같고 별도 파일인지도 대조한다. 새 매체는 별도 디렉터리에서 검사한다. 기존 서명·승인 절차와 독립적으로 안전하게 보관한 원기록은 계속 필요하다. 이 명령은 디스크와 기록 전부가 함께 바뀐 상황에서 원기록의 진위를 증명하지 않는다.
+실행할 때 `--case`에 위 시험 이름이나 `install`을 지정한다. `replay`는 중단 직후와 같은 디스크인지 대조한다. `reuse`는 같은 준비 폴더를 쓰거나 `--installed`로 원본을 지정한 경우 모두 원본과 복제본을 다시 읽는다. 각각의 스냅샷이 종료 기록과 일치하고 두 SHA256이 같아야 한다. 이어서 Python의 [samefile](https://docs.python.org/3/library/os.path.html#os.path.samefile)로 장치 번호와 inode를 함께 비교한다. 두 번호가 모두 같으면 같은 파일이므로 중단한다. 두 장치에서 inode만 일치하는 경우는 허용한다. 파일 누락, 링크, 조회 실패와 내용 변경은 모두 종료 2다.
+
+2026-12-31 KST에 `cdddf77` 보고서로 두 기존 결과를 읽기 전용으로 대조했다. 같은 준비 폴더의 시험(`505cb3e`)과 외부 설치본을 지정한 시험(`4e5820c`) 모두 `DISK_USED`와 QMP 8계수 0을 확인했다. 전자의 NVMe 추적은 계속 `NOT_RUN`이다. 후자는 VM 전체에서 읽기 382건이고 일반 쓰기·DSM·해제·Write Zeroes는 0건이었다. 두 시험의 파일은 같은 파일 시스템에 있었다. 서로 다른 장치에서 inode가 17로 겹치는 경우는 합성 시험으로 재현했다. 보고서만 바뀌었으므로 매체와 실행기가 같은 기존 부팅·설치·추적 근거를 유지했다.
+
+새 매체는 별도 디렉터리에서 검사한다. 기존 서명·승인 절차와 독립적으로 안전하게 보관한 원기록은 계속 필요하다. 이 명령은 디스크와 기록 전부가 함께 바뀐 상황에서 원기록의 진위를 증명하지 않는다.
 
 ### 부팅 도중 승인 입력을 바꾸는 시험
 
