@@ -155,3 +155,50 @@ class LabCheck(unittest.TestCase):
             with self.assertRaises(Invalid):
                 self.check.client_identity(self.root, manifest)
             derive.assert_not_called()
+
+    def test_no_connection_using_linked_or_malformed_installation_records(self):
+        from unittest.mock import patch
+        folder = self.root / "run-install"
+        folder.mkdir(mode=0o700)
+        digest = "a"*64
+        (self.root / "receipt.json").write_text('{"manifest":"' + digest + '"}')
+        serial = (b"BM_GRANT_CONSUMED\nBM_LATE_OK\nBM_FIRSTBOOT_PRELOGIN\n"
+                  b"BM_HOST_ID SHA256:" + b"a"*43 + b"\nBM_FIRSTBOOT_SSH_OK\n")
+        entries = {"spent": digest.encode() + b"\n", "install.log": serial, "port": b"23456\n"}
+
+        def connect():
+            return self.check.connect(self.root, "node02", "noble-r9700-v1", "0"*64)
+
+        with patch.object(self.check, "preflight"), patch.object(self.check, "confirm_metadata"), \
+             patch.object(self.check, "client_identity"), patch.object(self.check, "trust"), \
+             patch.object(self.check.subprocess, "run") as auth:
+            for name, content in entries.items():
+                (folder / name).write_bytes(content)
+            connect()
+            auth.assert_called_once()
+            auth.reset_mock()
+            for name in entries:
+                path = folder / name
+                other = self.root / name
+                path.rename(other)
+                for make in (path.symlink_to, path.hardlink_to):
+                    make(other)
+                    with self.subTest(name=name, link=make.__name__), self.assertRaises(Invalid):
+                        connect()
+                    path.unlink()
+                other.rename(path)
+            for name, malformed in (("spent", digest.encode()), ("port", b" 23456\n"),
+                                    ("port", b"+23456\n"), ("port", b"23456\n\n")):
+                (folder / name).write_bytes(malformed)
+                with self.subTest(name=name, kind=malformed[:1]), self.assertRaises(Invalid):
+                    connect()
+                (folder / name).write_bytes(entries[name])
+            auth.assert_not_called()
+
+    def test_ssh_does_not_expand_path_as_other_known_hosts(self):
+        with_space = self.root / "scratch space" / "run-install"
+        self.assertIn('UserKnownHostsFile="' + str(with_space / "known_hosts") + '"',
+                      self.check.options(with_space, 23456))
+        for name in ("unexpected%h", "line\nbreak", 'quote"', "path\\name", "path$variable"):
+            with self.subTest(name=name), self.assertRaises(Invalid):
+                self.check.options(self.root / name, 23456)

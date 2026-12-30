@@ -53,10 +53,11 @@ def trust(folder, port, data, expected):
 
 def options(folder, port):
     require(type(port) is int and 1024 <= port <= 65535, "PORT")
+    require(folder.is_absolute() and not re.search(r'[\x00-\x1f\x7f"\\%$]', str(folder)), "SSH_PATH")
     settings = ["BatchMode=yes", "StrictHostKeyChecking=yes", "ControlMaster=no",
                 "ControlPath=none", "IdentityAgent=none", "ForwardAgent=no", "IdentitiesOnly=yes",
                 "PreferredAuthentications=publickey", "ConnectTimeout=10", "UpdateHostKeys=no",
-                "GlobalKnownHostsFile=/dev/null", "UserKnownHostsFile=" + str(folder / "known_hosts"),
+                "GlobalKnownHostsFile=/dev/null", 'UserKnownHostsFile="' + str(folder / "known_hosts") + '"',
                 "HostKeyAlgorithms=ssh-ed25519", f"Port={port}"]
     return ["-F", "/dev/null", "-i", str(folder.parent / "lab-key"),
             *(word for option in settings for word in ("-o", option))]
@@ -103,19 +104,38 @@ def client_identity(root, manifest):
     require(result.stdout.split()[:2] == data.split()[:2], "KEY_PAIR")
 
 
+def evidence(path, limit):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+            and 0 < info.st_size <= limit and path.resolve() == path, "PROVENANCE")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as file:
+        current = os.fstat(file.fileno())
+        require(os.path.samestat(info, current) and current.st_nlink == 1, "PROVENANCE")
+        data = file.read(limit + 1)
+        require(len(data) == info.st_size, "PROVENANCE")
+        return data
+
+
 def connect(prepared, node, release, sha256):
     root = external_root(prepared)
     record = load(root / "receipt.json", outside=True)
     preflight(root, record, node, release, sha256)
     manifest = confirm_metadata(root, record)
     folder = root / "run-install"
-    require(folder.resolve() == folder and folder.is_dir() and (folder / "spent").is_file()
-            and (folder / "spent").read_text().strip() == record["manifest"], "PROVENANCE")
-    log = (folder / "install.log").read_bytes()
+    require(folder.resolve() == folder and folder.is_dir()
+            and evidence(folder / "spent", 65) == (record["manifest"] + "\n").encode("ascii"),
+            "PROVENANCE")
+    log = evidence(folder / "install.log", 16*1024**2)
     boot_order(log)
     client_identity(root, manifest)
     fingerprint = serial_id(log)
-    port = int((folder / "port").read_text())
+    value = evidence(folder / "port", 6)
+    require(re.fullmatch(rb"[1-9][0-9]{3,4}\n", value), "PORT")
+    return authenticate(folder, int(value), fingerprint)
+
+
+def authenticate(folder, port, fingerprint):
     config = options(folder, port)
     key = subprocess.run(["ssh-keyscan", "-T", "10", "-p", str(port), "-t", "ed25519", HOST],
                          capture_output=True, check=True, timeout=20)
