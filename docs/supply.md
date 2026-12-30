@@ -6,7 +6,7 @@
 
 Python 3.12, curl, GnuPG의 gpgv, [Cosign 3.1.7](https://github.com/sigstore/cosign/releases/tag/v3.1.7)이 필요하다. 실행 파일 출처와 해시를 먼저 확인한다. 격리 설치에는 Linux 컨테이너와 Docker의 amd64 실행 지원이 필요하다. ARM 호스트는 에뮬레이션 결과로 기록한다.
 
-저장소 밖 접근이 제한된 작업 디렉터리를 사용한다. 아래 환경 변수에는 전용 디렉터리 경로만 지정한다. 개인 식별값, 키 원문과 계정 세션은 넣지 않는다. 공급 파일은 약 6.81 GB이며 임시 파일, Linux 이미지와 설치 공간이 별도로 필요하다.
+저장소 밖 접근이 제한된 작업 디렉터리를 사용한다. 아래 환경 변수에는 전용 디렉터리 경로만 지정한다. 개인 식별값, 키 원문과 계정 세션은 넣지 않는다. 공급 파일은 약 6.82 GB이며 임시 파일, Linux 이미지와 설치 공간이 별도로 필요하다.
 
 ```sh
 umask 077
@@ -35,10 +35,22 @@ python3 -B -m bmkit.offline --release noble-r9700-v1 --cache "$BM_CACHE"
 
 호스트 검사 뒤 필요한 패키지 128개와 두 아카이브만 별도 임시 폴더에 복사한다. 컨테이너는 읽기 전용으로 받아 해시를 재검사한다. CPU 2개, 메모리 2 GiB로 제한하고 외부망을 끈다. APT는 외부 저장소를 읽지 않고 로컬 deb만 설치한다. 미완료 패키지, SSH 구성, SFTP 서버, 키 도구, Codex와 보조 파일, Tailscale, Node.js를 검사한다. 시험용 호스트키와 컨테이너는 종료 시 사라진다. 신규 SSH와 실제 전송, 부팅은 별도 단계에서 검증한다.
 
+### 원본 Desktop 사용자 공간에서 다시 설치하기
+
+기본 컨테이너와 설치 대상의 기본 패키지가 다르므로 두 시험을 모두 실행한다. 호스트에 xorriso가 필요하며 임시 공간 12 GiB 이상과 로컬 Docker의 별도 공간을 확보한다. 이 시험에서는 검증한 ISO의 `/casper/minimal.squashfs`만 꺼내고, 2,238,521,344바이트 및 별도 SHA256을 확인한다. 검증한 도구로 격리 컨테이너 안에서 풀어 새 로컬 이미지로 가져온다. 시험이 끝나면 새로 만든 이미지 하나만 제거한다.
+
+```sh
+python3 -B -m bmkit.offline --release noble-r9700-v1 --cache "$BM_CACHE" --desktop
+```
+
+원본의 패키지 상태를 APT로 모의 검사한 결과, 기본 컨테이너용 전체 패키지를 강제하면 GCC 버전 충돌이나 기존 데스크톱 패키지 삭제가 필요했다. 삭제 금지 조건을 유지하고, 같은 서명 인덱스에서 GCC 런타임과 libc6-dbg 등 4개를 추가 확보했다. Desktop은 기존 패키지와의 의존성에 맞는 57개만 사용한다. 이 중 53개는 기본 공급물과 공유한다. 저장소 안에는 169개의 고정 크기·해시와 검증 코드만 둔다.
+
+이 절차는 실제 패키지 설치와 실행을 확인한다. 부팅, 확장 속성, systemd 시작, SSH 접속, NIC·GPU 실물은 별도 시험이 필요하다. Desktop 시험은 기존 SSH 클라이언트를 갱신하고 서버를 추가한다. 서버가 이미 있는 컨테이너에서는 시작하지 않는다.
+
 ## 장애 재현
 
 1. 저장소 밖의 다른 빈 디렉터리에 같은 판본을 확보하고 두 경로에 각각 `supply`를 실행한다. 별도 디렉터리에 만든 폐기용 사본만 변경한다. 하드링크·심볼릭링크는 허용하지 않는다.
-2. ISO, SHA256SUMS.gpg, Codex 아카이브, OpenSSH 서버 deb를 매번 하나씩 같은 길이로 한 바이트 바꾼다. 사본만 지정하면 종료 2, 독립적으로 검증할 수 있는 대체본을 지정하면 `fallback`과 종료 0이어야 한다. 교체한 파일을 반환한 뒤 매회 주 사본까지 재검사한다.
+2. ISO, SHA256SUMS.gpg, Codex 아카이브, OpenSSH 서버 deb를 매번 하나씩 같은 길이로 한 바이트 바꾼다. 사본만 지정하면 종료 2, 독립적으로 검증할 수 있는 대체본을 지정하면 `fallback`과 종료 0이어야 한다. 폐기용 사본의 해당 파일을 원상 복구한 뒤 매회 주 사본까지 재검사한다.
 3. 변환된 Sigstore 증명은 본문과 별개로 손상시켜 거부를 확인한다. 증명이 없거나 두 사본 모두 실패하면 설치를 시도하지 않는다. 사본 간 개별 파일을 섞지 않는다.
 4. 자동 시험은 임시 디렉터리와 합성 바이트로만 실행한다. 실제 공급 검증과 네트워크 격리 시험은 별도 환경의 결과로 남긴다.
 
@@ -54,4 +66,4 @@ python3 -B -m bmkit.offline --release noble-r9700-v1 --cache "$BM_CACHE"
 |[Orca SSH](https://orca.dev/docs/ssh) · [Node.js 배포본](https://nodejs.org/dist/v24.22.3/) · [서명 키](https://github.com/nodejs/release-keys/tree/aa9c60e03ede6da1e133786ee621a6083b3a5e71)|Orca 1.4.326의 Linux x64 glibc 고정 런타임은 Node.js 24.22.3이다. 아카이브와 내부 실행 파일을 대조했다. 미러 루트는 캐시의 node 디렉터리이며 하위 경로는 v24.22.3/node-v24.22.3-linux-x64.tar.gz다. Orca 판본 변경 시 다시 확인한다. 실제 원격 서버 접속은 별도다.|
 |[AMD 지원표](https://rocm.docs.amd.com/en/docs-10.2.0/compatibility/compatibility-matrix.html) · [설치](https://rocm.docs.amd.com/en/docs-10.2.0/install/rocm.html) · [릴리스 정보](https://rocm.docs.amd.com/en/latest/about/release-notes.html)|R9700의 gfx1201, Ubuntu 24.04.5 HWE 7.0, ROCm 10.2.0의 Radeon 항목을 확인했다. 원본 manifest의 커널은 7.0.0-31-generic이다. amdgpu 31.70.1은 후보이며 대상 기기의 실제 커널·모듈 서명·PyTorch 휠·워크플로 시험 전 설치하지 않는다.|
 
-펌웨어와 마이크로코드, UEFI 시험용 도구 7개는 apt/tools에 별도로 검증한다. 운영 커널 변경과 GPU 활성화는 포함하지 않는다. 실제 장비의 PCI ID·펌웨어 로그는 [Linux r8169](https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/realtek/r8169_main.c) 및 대상 커널과 대조한다. [Secure Boot](https://documentation.ubuntu.com/security/security-features/platform-protections/secure-boot/)에서 서명이 불충분하면 자동으로 보안을 해제하지 않는다.
+펌웨어와 마이크로코드, 압축 해제 및 UEFI 시험용 도구 8개는 apt/tools에 별도로 검증한다. 운영 커널 변경과 GPU 활성화는 포함하지 않는다. 실제 장비의 PCI ID·펌웨어 로그는 [Linux r8169](https://github.com/torvalds/linux/blob/master/drivers/net/ethernet/realtek/r8169_main.c) 및 대상 커널과 대조한다. [Secure Boot](https://documentation.ubuntu.com/security/security-features/platform-protections/secure-boot/)에서 서명이 불충분하면 자동으로 보안을 해제하지 않는다.

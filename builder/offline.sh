@@ -6,7 +6,12 @@ test -f /.dockerenv
 test "$(dpkg --print-architecture)" = amd64
 test "$(uname -m)" = x86_64
 test ! -x /usr/sbin/sshd
-test ! -x /usr/bin/ssh
+if [[ ${1:-base} == desktop ]]; then
+  test -x /usr/bin/ssh
+  test -x /usr/bin/gnome-shell
+else
+  test ! -x /usr/bin/ssh
+fi
 test "$(wc -l < /proc/net/route)" = 1
 for f in /sys/class/net/*/flags; do
   if [[ "$f" != /sys/class/net/lo/flags ]]; then

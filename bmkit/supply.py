@@ -14,7 +14,7 @@ from . import validation
 from .validation import Invalid, ROOT, require
 
 VERSION = "noble-r9700-v1"
-LOCK_SHA256 = "4bf60bf4d885c5ce317d757c2d446f5484deb0f4ad493ac56b836017933233c5"
+LOCK_SHA256 = "c0ca95adfe848aa7398a70cedeb4d7cf5973f3f707114aa17d44cd5f17eddf0d"
 ISO = "ubuntu-24.04.5.1-desktop-amd64.iso"
 CODEX = "codex-package-x86_64-unknown-linux-musl.tar.gz"
 NODE = "node-v24.22.3-linux-x64.tar.gz"
@@ -48,7 +48,7 @@ def check_blob(root, name, pin):
 def verify_set(root, pins):
     for name, pin in pins.items():
         check_blob(root, name, pin)
-    for folder in ("apt/debs", "apt/tools"):
+    for folder in ("apt/debs", "apt/desktop", "apt/tools"):
         present = {p.relative_to(root).as_posix() for p in (root / folder).glob("*.deb")}
         require(present == {n for n in pins if n.startswith(folder + "/")}, "EXTRA_PACKAGE")
 
@@ -180,7 +180,7 @@ def validate_lock(lock):
     require(re.fullmatch(r"ubuntu@sha256:[a-f0-9]{64}", lock["base"]), "BASE")
     pins = lock["files"]
     for name, pin in pins.items():
-        require(re.fullmatch(r"(?:iso|apt/(?:debs|index|tools)|codex|node/v24\.22\.3)/"
+        require(re.fullmatch(r"(?:iso|apt/(?:debs|desktop|index|tools)|codex|node/v24\.22\.3)/"
                              r"[A-Za-z0-9][A-Za-z0-9%_.+~-]+", name), "PATH")
         require(isinstance(pin, list) and len(pin) == 2 and type(pin[0]) is int
                 and pin[0] > 0 and re.fullmatch(r"[a-f0-9]{64}", pin[1]), "PIN")

@@ -101,6 +101,51 @@ class Cache(unittest.TestCase):
         with self.assertRaises(Invalid):
             inputs({"apt/debs/client_1_amd64.deb": self.pin})
 
+    def test_desktop_mode_validates_before_extraction(self):
+        result = subprocess.run([sys.executable, "-B", "-m", "bmkit.offline", "--help"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertIn("--desktop", result.stdout)
+        result = subprocess.run([sys.executable, "-B", "-m", "bmkit.offline", "--desktop",
+                                 "--release", "noble-r9700-v1", "--cache", str(self.root)],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn(str(self.root), result.stderr)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_offline_containers_are_bounded_and_cannot_pull(self):
+        from bmkit.offline import container
+        command = container(self.root, "pinned")
+        for flag in ("--pull=never", "--rm", "--network=none", "--cpus=2", "--memory=2g",
+                     "--pids-limit=384", "--platform=linux/amd64"):
+            self.assertIn(flag, command)
+        self.assertNotIn("--privileged", command)
+        self.assertTrue(any(arg.endswith("target=/cache,readonly") for arg in command))
+
+    def test_desktop_depends_on_the_iso_instead_of_upgrading_everything(self):
+        from bmkit.offline import inputs
+        from bmkit.supply import release_files
+        pins = release_files("noble-r9700-v1")
+        isolated, desktop = inputs(pins), inputs(pins, desktop=True)
+        self.assertEqual(len(isolated), 130)
+        self.assertEqual(len(desktop), 59)
+        for name in ("gcc-14-base", "libc6-dbg", "libstdc++6", "libgcc-s1"):
+            subset = {n for n in desktop if n.startswith("apt/desktop/" + name + "_")}
+            self.assertEqual(len(subset), 1)
+            self.assertTrue(set(isolated).isdisjoint(subset))
+            with self.assertRaises(Invalid):
+                inputs({n: pin for n, pin in pins.items() if n not in subset}, desktop=True)
+        for name in ("openssh-server", "openssh-client", "openssh-sftp-server",
+                     "build-essential", "git", "tailscale", "curl"):
+            self.assertTrue(any(n.startswith("apt/debs/" + name + "_") for n in desktop))
+        self.assertFalse(any("python3.12_" in n for n in desktop))
+
+    def test_desktop_rejects_duplicate_versions(self):
+        from bmkit.offline import inputs
+        from bmkit.supply import release_files
+        pins = release_files("noble-r9700-v1")
+        with self.assertRaises(Invalid):
+            inputs(pins | {"apt/debs/openssh-server_other_amd64.deb": self.pin}, desktop=True)
+
     def test_bad_decompression_size_stops_before_staging(self):
         from bmkit.acquire import decompress
         import lzma
