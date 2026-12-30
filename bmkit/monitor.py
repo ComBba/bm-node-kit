@@ -29,10 +29,19 @@ def counters(rows, case):
 
 
 def compare(before, after, case):
-    require(before.keys() == after.keys() and all(not any(stats.values())
-            for stats in before.values()), "INITIAL_IO")
+    # 사후 검증에서 읽은 JSON도 실행 중 QMP와 동일한 계수 집합이어야 한다.
+    expected = {"target", "other"} if case == "extra" else {"target"}
+    for table in (before, after):
+        require(isinstance(table, dict) and table.keys() == expected, "DEVICES")
+        for row in table.values():
+            require(isinstance(row, dict) and row.keys() == set(WRITES)
+                    and all(type(n) is int and n >= 0 for n in row.values()), "STATS")
+    require(all(not any(stats.values()) for stats in before.values()), "INITIAL_IO")
     if case == "install":
-        require(after["target"]["wr_operations"] > 0 and after["target"]["wr_bytes"] > 0, "NO_IO")
+        target = after["target"]
+        require(target["wr_operations"] > 0 and target["wr_bytes"] > 0, "NO_IO")
+        require(not any(n for k, n in target.items() if k.startswith(("failed_", "invalid_"))),
+                "IO_ERROR")
     else:
         require(before == after, "WRITES")
 

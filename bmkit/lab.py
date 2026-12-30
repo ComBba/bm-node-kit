@@ -246,6 +246,18 @@ def boot_order(log):
     require(offsets == sorted(offsets), "ORDER")
 
 
+def installation_change(before, after):
+    for record in (before, after):
+        require(isinstance(record, dict) and set(record) == {"blank.raw"}, "POST_INSTALL")
+        stats = record["blank.raw"]
+        require(isinstance(stats, list) and len(stats) == 5
+                and all(type(value) is int and value >= 0 for value in stats[:4])
+                and isinstance(stats[4], str) and re.fullmatch("[a-f0-9]{64}", stats[4]),
+                "POST_INSTALL")
+    old, new = before["blank.raw"], after["blank.raw"]
+    require(old[:2] == new[:2] and old[2] == 0 < new[2] and old[-1] != new[-1], "POST_INSTALL")
+
+
 def copy_installed(root, destination, digest):
     # 종료 후 기록과 다시 맞춘 설치본의 별도 사본만 쓴다. 허가용 created 표식은 만들지 않는다.
     folder = root / "run-install"
@@ -259,8 +271,11 @@ def copy_installed(root, destination, digest):
         require(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1, "REUSE")
     require((folder / "spent").read_bytes() == (digest + "\n").encode("ascii"), "PROVENANCE")
     boot_order((folder / "install.log").read_bytes())
-    _, recorded = load(folder / "install.comparison.json", outside=True)
-    require(set(recorded) == {"blank.raw"} and snapshot(folder) == recorded, "POST_INSTALL")
+    initial, final = load(folder / "install.writes.json", outside=True)
+    compare(initial, final, "install")
+    empty, recorded = load(folder / "install.comparison.json", outside=True)
+    installation_change(empty, recorded)
+    require(snapshot(folder) == recorded, "POST_INSTALL")
     options = ["-c", "-n"] if sys.platform == "darwin" else ["--reflink=auto", "--sparse=always", "-n"]
     subprocess.run(["cp", *options, source, disk], capture_output=True, check=True, timeout=1200)
     require(not source.samefile(disk) and snapshot(destination)["blank.raw"][-1]
@@ -322,7 +337,8 @@ def run(prepared, firmware, node, release, sha256, case):
     serial = (folder / (case + ".log")).read_bytes()
     require(b"Secure boot enabled" in serial, "SECURE_BOOT")
     if case == "install":
-        require(allowed and before != after, "INSTALL")
+        require(allowed, "INSTALL")
+        installation_change(before, after)
         boot_order(serial)
     else:
         require(not allowed and before == after and b"BM_GRANT_CONSUMED" not in serial, "WROTE")

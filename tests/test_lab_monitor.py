@@ -75,3 +75,19 @@ class Monitor(unittest.TestCase):
             self.assertEqual(args[args.index("-qmp")+1], "stdio")
             self.assertEqual("-no-reboot" in args, mode != "install")
             self.assertNotIn("telnet", " ".join(args))
+
+    def test_reloaded_files_require_all_disks_and_exact_integer_counters(self):
+        initial = self.monitor.counters([self.row], "install")
+        for wrong in ({}, {"target": {}}, {"target": initial["target"] | {"wr_bytes": False}},
+                      {"target": initial["target"] | {"unexpected": 0}}):
+            with self.subTest(count=len(wrong)), self.assertRaises(Invalid):
+                self.monitor.compare(wrong, wrong, "missing")
+        with self.assertRaises(Invalid):
+            self.monitor.compare(initial, initial, "extra")
+        final = {"target": initial["target"] | {"wr_operations": 3, "wr_bytes": 4096}}
+        for field in ("failed_wr_operations", "invalid_wr_operations",
+                      "failed_unmap_operations", "invalid_unmap_operations"):
+            broken = {"target": final["target"] | {field: 1}}
+            with self.subTest(field=field), self.assertRaises(Invalid):
+                self.monitor.compare(initial, broken, "install")
+        self.monitor.compare(initial, final, "install")

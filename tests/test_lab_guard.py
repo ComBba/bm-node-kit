@@ -315,11 +315,31 @@ class Launch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.lab.copy_installed(root, destination, "f"*64)
             self.assertFalse((destination / "blank.raw").exists())
-            metadata.write_text(json.dumps([{}, {"blank.raw": []}]))
-            with self.assertRaises(ValueError):
+            before = copy.deepcopy(snapshot)
+            before["blank.raw"][2] = 0
+            before["blank.raw"][-1] = hashlib.sha256(b"\x00"*len(original.read_bytes())).hexdigest()
+            metadata.write_text(json.dumps([before, snapshot]))
+            with self.assertRaises((ValueError, OSError)):
                 self.lab.copy_installed(root, destination, digest)
             self.assertFalse((destination / "blank.raw").exists())
-            metadata.write_text(json.dumps([{}, snapshot]))
+            from bmkit.monitor import WRITES
+            counters = dict.fromkeys(WRITES, 0)
+            (source / "install.writes.json").write_text(json.dumps([
+                {"target": counters}, {"target": counters | {"wr_bytes": 4096, "wr_operations": 1}}]))
+            for invalid in ([{}, snapshot], [before, {"blank.raw": []}]):
+                metadata.write_text(json.dumps(invalid))
+                with self.assertRaises(ValueError):
+                    self.lab.copy_installed(root, destination, digest)
+                self.assertFalse((destination / "blank.raw").exists())
+            for field in (0, 1, 2, 4):
+                bad = copy.deepcopy(before)
+                bad["blank.raw"][field] = (snapshot["blank.raw"][field] if field in (2, 4)
+                                           else before["blank.raw"][field]+1)
+                metadata.write_text(json.dumps([bad, snapshot]))
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    self.lab.copy_installed(root, destination, digest)
+                self.assertFalse((destination / "blank.raw").exists())
+            metadata.write_text(json.dumps([before, snapshot]))
             self.lab.copy_installed(root, destination, digest)
             copied = destination / "blank.raw"
             self.assertNotEqual(copied.stat().st_ino, original.stat().st_ino)
