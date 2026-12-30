@@ -177,3 +177,23 @@ class Isolation(unittest.TestCase):
             self.assertIn("label=bmkit.disposable=" + resource.identity, log.getvalue())
             self.assertNotIn(" rm ", log.getvalue())
             remove.assert_not_called()
+
+    def test_recheck_command_survives_failed_first_or_late_lookup(self):
+        import io
+        from bmkit.disposable import cleanup
+        for kind in ("container", "image"):
+            for delay in (0, 1, 10):
+                for failure in (OSError(), subprocess.CalledProcessError(1, "docker"),
+                                subprocess.TimeoutExpired("docker", 1)):
+                    with self.subTest(kind=kind, delay=delay, error=type(failure).__name__), \
+                         patch("time.sleep") as sleep, patch("sys.stderr", new_callable=io.StringIO) as output, \
+                         patch("bmkit.disposable.matches", side_effect=[[]]*delay + [failure]), \
+                         patch("bmkit.disposable.subprocess.run") as remove:
+                        with self.assertRaises(type(failure)) as raised:
+                            cleanup(kind, "a"*32, None, delayed=True)
+                        self.assertIs(raised.exception, failure)
+                        self.assertEqual(sleep.call_count, delay)
+                        self.assertEqual(output.getvalue().count("docker " + kind + " ls"), 1)
+                        self.assertIn("--filter label=bmkit.disposable=" + "a"*32, output.getvalue())
+                        self.assertNotIn(" rm ", output.getvalue())
+                        remove.assert_not_called()

@@ -3,6 +3,7 @@
 import json
 import os
 import select
+import stat
 import time
 
 from . import nvme
@@ -115,15 +116,27 @@ class Monitor:
         return counters(self.call("query-blockstats"), case)
 
 
+def complete_request(path, digest):
+    expected = (digest + "\n").encode("ascii")
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid(),
+            "POWER_REQUEST")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        current = os.fstat(file.fileno())
+        require(os.path.samestat(info, current) and current.st_nlink == 1, "POWER_REQUEST")
+        data = file.read(len(expected)+1)
+    # 배타적으로 생성한 직후에는 아직 쓰기 버퍼의 일부만 보일 수 있다.
+    require(expected.startswith(data), "POWER_REQUEST")
+    return data == expected
+
+
 def wait_for_shutdown(monitor, folder, digest, allowed):
     end = time.monotonic() + (21600 if allowed else 180)
     request = folder / "poweroff"
     sent = False
     while monitor.state() != "shutdown":
         require(time.monotonic() < end, "POWER_TIMEOUT")
-        if allowed and not sent and request.exists():
-            require(request.is_file() and not request.is_symlink() and request.stat().st_nlink == 1
-                    and request.read_bytes() == (digest + "\n").encode("ascii"), "POWER_REQUEST")
+        if allowed and not sent and os.path.lexists(request) and complete_request(request, digest):
             monitor.call("system_powerdown")
             end = time.monotonic() + 300
             sent = True

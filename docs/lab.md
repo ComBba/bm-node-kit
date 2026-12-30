@@ -52,7 +52,7 @@ python3 -B -m bmkit.labcheck --prepared "$BM_OUT" --node node02 \
   --release noble-r9700-v1 --sha256 "$BM_CONFIRMED"
 ```
 
-시험을 모두 마친 뒤 같은 `labcheck`에 `--poweroff`를 붙인다. 모든 검사와 동기화가 성공해야 같은 설치 폴더에 종료 요청이 기록된다. 실행기가 QEMU에 ACPI 전원 종료를 요청하고 게스트 종료를 기다린다. 요청만으로 설치 성공을 기록하지 않는다.
+시험을 모두 마친 뒤 같은 `labcheck`에 `--poweroff`를 붙인다. 모든 검사와 동기화가 성공해야 같은 설치 폴더에 종료 요청이 기록된다. 파일이 만들어진 직후에는 아직 내용이 기록되지 않았을 수 있다. 예상한 기록의 접두사만 보이면 전체 대기 기한을 연장하지 않고 다음 조회까지 기다린다. 기존 전용 폴더의 단일 일반 파일에 정확한 한 줄이 기록되면 실행기가 QEMU에 ACPI 전원 종료를 요청하고 게스트 종료를 기다린다. 요청만으로 설치 성공을 기록하지 않는다.
 
 첫 부팅 서비스는 시험 사용자의 로그인 세션이 없고 공개키 방식과 SSH 서비스가 활성화됐는지 검사한다. 고정한 Ubuntu에선 사용자 및 SSH 준비가 `cloud-init.service`에서 이뤄진다. 첫 부팅 검사를 이 서비스와 `ssh.service` 뒤에 둔다. [systemd 대상의 기본 순서](https://www.freedesktop.org/software/systemd/man/latest/systemd.target.html)와 해당 이미지의 단위 파일을 대조했다. `multi-user.target`에 포함된 서비스가 이 대상보다 늦은 `cloud-final.service`까지 기다리면 순환이 생겨 검사가 빠졌다. 일회성 허가 소비, 설치 후반 성공, 로그인 전 확인, 호스트 신원과 SSH 준비가 직렬 로그에 이 순서로 각각 한 번만 있어야 한다.
 

@@ -91,3 +91,63 @@ class Monitor(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(Invalid):
                 self.monitor.compare(initial, broken, "install")
         self.monitor.compare(initial, final, "install")
+
+
+class Shutdown(unittest.TestCase):
+    def setUp(self):
+        from bmkit import monitor
+        from unittest.mock import Mock
+        import tempfile
+        from pathlib import Path
+        self.monitor = monitor
+        self.qmp = Mock()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.request = self.root / "poweroff"
+        self.digest = "d"*64
+        self.value = (self.digest + "\n").encode()
+
+    def test_writer_paused_before_flush_does_not_force_shutdown(self):
+        from unittest.mock import patch
+        for size in (0, 1, 63, 64, 65):
+            with self.subTest(size=size), self.request.open("xb") as writer:
+                writer.write(self.value[:size])
+                writer.flush()
+                self.qmp.reset_mock()
+                self.qmp.state.side_effect = ["running", "running", "shutdown"]
+
+                def complete(_):
+                    if writer.tell() < len(self.value):
+                        self.qmp.call.assert_not_called()
+                        writer.write(self.value[writer.tell():])
+                        writer.flush()
+
+                with patch("time.sleep", side_effect=complete):
+                    self.monitor.wait_for_shutdown(self.qmp, self.root, self.digest, True)
+                self.qmp.call.assert_called_once_with("system_powerdown")
+            self.request.unlink()
+
+    def test_invalid_or_overlong_requests_and_links_never_signal_acpi(self):
+        for data in (b"x", self.value + b" ", b"\n", self.value[:32] + b"z"):
+            self.request.write_bytes(data)
+            with self.assertRaisesRegex(Invalid, "POWER_REQUEST"):
+                self.monitor.wait_for_shutdown(self.qmp, self.root, self.digest, True)
+        self.request.write_bytes(self.value)
+        alias = self.root / "alias"
+        alias.hardlink_to(self.request)
+        with self.assertRaisesRegex(Invalid, "POWER_REQUEST"):
+            self.monitor.wait_for_shutdown(self.qmp, self.root, self.digest, True)
+        self.request.unlink()
+        self.request.symlink_to(alias)
+        with self.assertRaisesRegex(Invalid, "POWER_REQUEST"):
+            self.monitor.wait_for_shutdown(self.qmp, self.root, self.digest, True)
+        self.qmp.call.assert_not_called()
+
+    def test_partial_frame_does_not_extend_the_overall_deadline(self):
+        from unittest.mock import patch
+        self.request.write_bytes(self.value[:2])
+        with patch("time.sleep"), patch("time.monotonic", side_effect=[10, 11, 21611]):
+            with self.assertRaisesRegex(Invalid, "POWER_TIMEOUT"):
+                self.monitor.wait_for_shutdown(self.qmp, self.root, self.digest, True)
+        self.qmp.call.assert_not_called()
