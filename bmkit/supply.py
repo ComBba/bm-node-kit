@@ -126,9 +126,11 @@ def signed(keyring, expected, *args):
         status = subprocess.run(
             ["gpgv", "--keyring", keyring, "--status-fd", "1", *args],
             env={**os.environ, "GNUPGHOME": tmp}, capture_output=True, check=True, timeout=60)
-    valid = [s.split()[2] for s in status.stdout.decode().splitlines()
-             if s.startswith("[GNUPG:] VALIDSIG ")]
-    require(valid == [expected], "SIGNER")
+    # Linux의 다른 상태 줄에는 UTF-8이 아닌 바이트가 올 수 있다.
+    prefix = b"[GNUPG:] VALIDSIG "
+    valid = [line[len(prefix):].partition(b" ")[0] for line in status.stdout.split(b"\n")
+             if line.startswith(prefix)]
+    require(valid == [expected.encode("ascii")], "SIGNER")
 
 
 def verify_apt(cache, pins):
