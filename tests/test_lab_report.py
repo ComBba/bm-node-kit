@@ -5,6 +5,7 @@ import contextlib
 import copy
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -190,29 +191,130 @@ class Report(unittest.TestCase):
                     self.report.review(self.root, case, self.digest, self.size)
             read.assert_not_called()
 
-    def test_reuse_matches_installed_bytes_but_must_be_a_different_disk_file(self):
+    def reuse_pair(self, *, external=True, content=b"A"*4096, inode=None):
+        self.size = 4096
+        self.root = self.root / "prepared"
+        self.root.mkdir()
+        source = self.root / "run-install"
+        target = self.root / "run-reuse"
+        source.mkdir()
+        target.mkdir()
+        (source / "blank.raw").write_bytes(b"A"*self.size)
+        self.replica = target / "blank.raw"
+        self.replica.write_bytes(content)
+        installed = self.report.snapshot(source)
+        clone = self.report.snapshot(target)
+        if inode is not None:
+            installed["blank.raw"][0] = clone["blank.raw"][0] = inode
+        before = copy.deepcopy(installed)
+        before["blank.raw"][2] = 0
+        before["blank.raw"][-1] = "0"*64
         self.save("install", self.installed, [self.zero, self.written],
-                  [self.empty, self.used], spent=True)
-        clone = copy.deepcopy(self.used)
-        clone["blank.raw"][0] += 1
+                  [before, installed], spent=True)
         reason = self.denied.replace(b"NO_GRANT", b"DISK_USED")
         self.save("reuse", reason, [self.zero]*2, [clone]*2)
-        self.assertEqual(self.read("reuse", clone)["reason"], "DISK_USED")
-        saved = self.root / "archive"
-        saved.mkdir()
-        (self.root / "run-install").rename(saved / "run-install")
-        with patch.object(self.report, "snapshot", side_effect=[self.used, clone]):
-            verified = self.report.review(self.root, "reuse", self.digest, self.size, installed=saved)
-            self.assertEqual(verified["reason"], "DISK_USED")
-        with patch.object(self.report, "snapshot", return_value=clone), self.assertRaises(Invalid):
-            self.report.review(self.root, "reuse", self.digest, self.size, installed=saved)
-        (saved / "run-install").rename(self.root / "run-install")
-        for index, value in [(0, self.used["blank.raw"][0]), (4, "0"*64)]:
-            bad = copy.deepcopy(clone)
-            bad["blank.raw"][index] = value
-            self.save("reuse", reason, [self.zero]*2, [bad]*2)
-            with self.assertRaises(Invalid):
-                self.read("reuse", bad)
+        self.archive = None
+        if external:
+            self.archive = self.root.parent / "archive"
+            self.archive.mkdir()
+            source = source.rename(self.archive / "run-install")
+        self.original = source / "blank.raw"
+        return {source: installed, target: clone}
+
+    def reuse(self):
+        return self.report.review(self.root, "reuse", self.digest, self.size, installed=self.archive)
+
+    def test_reuse_compares_device_and_inode_together(self):
+        records = self.reuse_pair(inode=17)
+        stat = Path.stat
+        devices = {self.original: 1, self.replica: 2}
+
+        def metadata(path, **kwargs):
+            if path in devices:
+                return os.stat_result((0, 17, devices[path]) + (0,)*7)
+            return stat(path, **kwargs)
+
+        # 서로 다른 장치와 동일한 파일을 고정하고 실제 samefile 비교를 실행한다.
+        with patch.object(Path, "stat", metadata):
+            with patch.object(self.report, "snapshot", side_effect=records.__getitem__):
+                self.assertEqual(self.reuse()["reason"], "DISK_USED")
+            devices[self.replica] = devices[self.original]
+            with patch.object(self.report, "snapshot", side_effect=records.__getitem__), \
+                 self.assertRaisesRegex(Invalid, "^COPY$"):
+                self.reuse()
+
+    def test_reuse_rechecks_installed_and_copied_bytes(self):
+        self.reuse_pair()
+        self.assertEqual(self.reuse()["reason"], "DISK_USED")
+        for path in (self.original, self.replica):
+            with self.subTest(disk=path.parent.name):
+                info = path.stat()
+                times = (info.st_atime_ns, info.st_mtime_ns)
+                path.write_bytes(b"B"*self.size)
+                os.utime(path, ns=times)
+                with self.assertRaisesRegex(Invalid, "^CHANGED$"):
+                    self.reuse()
+                path.write_bytes(b"A"*self.size)
+                os.utime(path, ns=times)
+
+    def test_reuse_same_folder_rechecks_both_files(self):
+        self.reuse_pair(external=False)
+        self.assertEqual(self.reuse()["reason"], "DISK_USED")
+        self.original.write_bytes(b"B"*self.size)
+        with self.assertRaisesRegex(Invalid, "^CHANGED$"):
+            self.reuse()
+
+    def test_reuse_requires_equal_hashes_even_if_both_snapshots_match(self):
+        self.reuse_pair(content=b"B"*4096)
+        with self.assertRaisesRegex(Invalid, "^COPY$"):
+            self.reuse()
+
+    def test_reuse_rejects_missing_files_and_links(self):
+        self.reuse_pair()
+        for path, other in ((self.original, self.replica), (self.replica, self.original)):
+            with self.subTest(disk=path.parent.name):
+                saved = path.rename(path.with_suffix(".saved"))
+                with self.assertRaises((Invalid, OSError)):
+                    self.reuse()
+                for link in (path.hardlink_to, path.symlink_to):
+                    link(other)
+                    with self.assertRaises(Invalid):
+                        self.reuse()
+                    path.unlink()
+                saved.rename(path)
+
+    def fail_identity_lookup(self, failed):
+        stat = Path.stat
+
+        def metadata(path, **kwargs):
+            if path == failed and kwargs.get("follow_symlinks", True):
+                raise PermissionError("private-file")
+            return stat(path, **kwargs)
+
+        return patch.object(Path, "stat", metadata)
+
+    def test_reuse_cannot_assume_distinct_files_when_stat_fails(self):
+        self.reuse_pair()
+        for failed in (self.original, self.replica):
+            with self.subTest(disk=failed.parent.name), self.fail_identity_lookup(failed), \
+                 self.assertRaises(PermissionError):
+                self.reuse()
+
+    def test_failed_identity_lookup_stops_cli_without_disclosing_paths(self):
+        self.reuse_pair()
+        argv = ["report", "--case", "reuse", "--node", "node02", "--release", "lab",
+                "--sha256", "a"*64, "--prepared", str(self.root), "--installed", str(self.archive)]
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "argv", argv), \
+             patch.object(self.report, "preflight", return_value={"size": self.size}), \
+             patch.object(self.report, "confirm_metadata"), \
+             patch.object(self.report, "installed_source", return_value=self.archive), \
+             self.fail_identity_lookup(self.replica), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            (self.root / "receipt.json").write_text(json.dumps({"manifest": self.digest}))
+            self.assertEqual(self.report.main(), 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "기록 대조 중단 [EVIDENCE]\n")
 
     def test_incomplete_or_reordered_install_stages_never_count_as_completed(self):
         for bad in (self.installed.replace(b"BM_PROBE_OK", b"missing"),

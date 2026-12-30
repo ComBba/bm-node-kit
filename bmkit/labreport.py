@@ -78,13 +78,13 @@ def review(root, case, digest, size, *, installed=None):
     if case == "replay":
         _, _, previous, _, _ = recorded(root, "interrupt", digest, size)
         require(previous == after, "REPLAY")
+    require(snapshot(folder) == after, "CHANGED")
     if case == "reuse":
         source, _, previous, _, _ = recorded(installed or root, "install", digest, size)
-        if installed is not None:
-            require(snapshot(source) == previous, "CHANGED")
-        require(previous["blank.raw"][0] != after["blank.raw"][0]
+        require(snapshot(source) == previous, "CHANGED")
+        # 두 파일 시스템에서 inode 번호가 같을 수 있다. 기존 기록 형식은 그대로 둔다.
+        require(not (source / "blank.raw").samefile(folder / "blank.raw")
                 and previous["blank.raw"][-1] == after["blank.raw"][-1], "COPY")
-    require(snapshot(folder) == after, "CHANGED")
     return {"case": case, "reason": reason, "disks": counts, "unchanged": case != "install",
             "nvme": commands, "rechecked": True, "physical": False}
 
