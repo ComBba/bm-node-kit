@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -130,6 +131,21 @@ class InvalidLayers(unittest.TestCase):
                 f.write_text(json.dumps(json.loads(original) | edits))
                 self.rejects(["plan", "--node", "node01"], code)
                 f.write_text(original)
+
+    def test_same_slot_label_on_independent_boards_after_profile_review(self):
+        profile = self.root / "profiles/boards/eagle-ice.json"
+        changes = json.loads(profile.read_text()) | {"nvme_slot": "M.2_1"}
+        profile.write_text(json.dumps(changes))
+        self.rejects(["plan"], "COMPATIBILITY")  # 아직 판본에 등록하지 않은 변경
+        common = self.root / "defaults/common.json"
+        config = json.loads(common.read_text())
+        descriptor = json.dumps(changes, sort_keys=True, separators=(",", ":")).encode()
+        config["board_sha256"]["eagle-ice"] = hashlib.sha256(descriptor).hexdigest()
+        common.write_text(json.dumps(config))
+        result = cli("plan", cwd=self.root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([p["nvme_slot"] for p in json.loads(result.stdout)], ["M.2_1"] * 2)
+        self.assertFalse(any(p["write_allowed"] for p in json.loads(result.stdout)))
 
     def test_duplicate_keys_and_invalid_numbers(self):
         f = self.root / "nodes/node02.json"

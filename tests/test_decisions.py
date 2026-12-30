@@ -68,6 +68,8 @@ class Scenario(unittest.TestCase):
             local.write_text(json.dumps(inventory()))
             obs.write_text(json.dumps(observation(node) | edits))
             result = cli("simulate", "--node", node, "--local", str(local), "--facts", str(obs))
+        # 다른 단언이 실패해도 노출된 출력을 예외 본문에 다시 쓰지 않는다.
+        self.assertFalse("SYNTHETICSSD" in result.stdout + result.stderr, "식별값 노출")
         self.assertEqual(result.returncode, 3 if verdict == "STOP" else 0, result.stderr)
         packet = json.loads(result.stdout)
         self.assertEqual(packet["verdict"], verdict)
@@ -76,7 +78,6 @@ class Scenario(unittest.TestCase):
         if reason:
             self.assertEqual(packet["reasons"][0], reason)
         return packet["reasons"]
-        self.assertNotIn("SYNTHETICSSD", result.stdout + result.stderr)
 
 
 class Matrix24(Scenario):
@@ -126,6 +127,10 @@ class MixedErrors(Scenario):
                                     (dict(authenticated=False), "WAIT", "AUTH")]:
             reasons = self.assess("node02", failed | edits, outcome, why)
             self.assertEqual(reasons, [why, "REMOTE_VERSION", "REMOTE_SIGNATURE"])
+
+    def test_orca_and_offline_reasons_together(self):
+        reasons = self.assess("node02", dict(online=False, orca_cached=False), "SSH_ONLY", "ORCA")
+        self.assertEqual(reasons, ["ORCA", "OFFLINE"])
 
     def test_orca_online_and_case_folded_disk_identity(self):
         self.assess("node02", dict(orca_cached=False), "NEXT", None)

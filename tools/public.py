@@ -15,9 +15,10 @@ PRIVATE = re.compile(
     r"[\w.+-]+@(?!users\.noreply\.github\.com\b|github\.com\b)[\w.-]+\.\w+"
 )
 ASSIGNMENT = re.compile(
-    r"""(?ix)(?<![\w-])["']?(?:passw(?:or)?d|(?:access[-_]?|refresh[-_]?|api[-_]?)?token|"""
-    r"""(?:api|auth|private)[-_]?key|(?:client[-_]?)?secret|cookie)["']?\s*[:=]\s*"""
-    r"""(?:[rubf]{0,2}["'][^"'\r\n]+["']|[\w./+=-]{8,}(?=$|[\s,;}\]]))"""
+    r"""(?ix)(?<![\w-])["']?(?:[a-z0-9]+[-_])*"""
+    r"""(?:passw(?:or)?d|(?:access|refresh|api)?token|(?:api|auth|private)[-_]?key|(?:client)?secret|cookie)"""
+    r"""["']?[ \t]*[:=][ \t]*"""
+    r"""(?:[rubf]{0,2}["'][^"'\r\n]+["']|(?![a-z_][\w.]*[ \t]*\()[^\s'"]{8,})"""
 )
 CARRIER = re.compile(r"(?<![\d.])100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\d)")
 # 명시 목록 도입 전 두 트리만 별도로 고정한다. 새 커밋에서는 목록 생략 불가.

@@ -69,7 +69,8 @@ class Publish(unittest.TestCase):
 
     def test_quoted_secrets_and_carrier_addresses(self):
         value = "SENTINEL" + "9" * 12
-        for key in ["password", "api_key", "access_token", "AuthKey", "private-key", "secret"]:
+        for key in ["password", "api_key", "access_token", "accessToken", "refreshToken",
+                    "apiToken", "clientSecret", "AuthKey", "private-key", "secret"]:
             for pattern in ['"{}": "{}"', "'{}': '{}'", '{} = "{}"']:
                 self.doc.write_text(pattern.format(key, value))
                 self.commit()
@@ -86,6 +87,17 @@ class Publish(unittest.TestCase):
                          ["63.255.255", "128.0.0", "64.256.3", "64.0.256"])
         self.doc.write_text(value + ' "token_count": "20" "password": "" ' +
                             ' "authkey": null ' + 'token = calculate()')
+        self.commit()
+        self.audit("PASS", "--history")
+
+    def test_normal_field_names_empty_values_and_calls(self):
+        pairs = [("password_hint", "harmless"), ("nonsecret", "documentation"),
+                 ("DB_PASSWORD_RESET", "manual-only"), ("OPENAI_API_KEY_NAME", "example"),
+                 ("user_password", ""), ("token_count", "1234567890")]
+        self.doc.write_text("\n".join(f"{name} = '{value}'" for name, value in pairs)
+                            + "\nDB_PASSWORD = os.getenv('fixture')\n"
+                            + "user_password = make_password()\n"
+                            + "token: null\n")
         self.commit()
         self.audit("PASS", "--history")
 
@@ -120,3 +132,28 @@ class Publish(unittest.TestCase):
             self.doc.write_bytes(data)
             self.commit()
             self.audit(code)
+
+
+def sensitive_example(field, separator, value):
+    def check(self):
+        self.doc.write_text(field + separator + value + "\n")
+        self.commit()
+        with self.subTest(revision="current"):
+            self.audit("SECRET")
+        self.doc.write_text("restored\n")
+        self.commit()
+        self.audit("PASS")
+        with self.subTest(revision="history"):
+            self.audit("SECRET", "--history")
+    return check
+
+
+for label, field, separator, value in [
+    ("hash", "password", ": ", "$6$SENTINEL$" + "a"*20),
+    ("punctuation", "passwd", "=", "SENTINEL@!9"),
+    ("token", "token", ": ", "SENTINEL:token:1"),
+    ("database", "DB_PASSWORD", "=", "SENTINEL_12345"),
+    ("provider", '"OPENAI_API_KEY"', ": ", '"SENTINEL_12345"'),
+    ("user", "'user_password'", ": ", "'SENTINEL_12345'"),
+]:
+    setattr(Publish, "test_sensitive_" + label, sensitive_example(field, separator, value))

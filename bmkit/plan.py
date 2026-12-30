@@ -41,8 +41,6 @@ def plans(local=None):
         require(hashlib.sha256(canonical).hexdigest() == board_pins[name], "COMPATIBILITY")
         require(len(board["slots"]) == board["capacity"] and board["gpu"] in gpus,
                 "COMPATIBILITY")
-    for field in ("nvme_slot", "function"):
-        require(len({board[field] for board in boards.values()}) == len(boards), "COMPATIBILITY")
     roles = _catalog("role", "roles", ROLE_SLOTS)
     for name, role in roles.items():
         require(role["service"] == name and role["exclusive"] == ROLE_SLOTS[name], "CONFLICT")

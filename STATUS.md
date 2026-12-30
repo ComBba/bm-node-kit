@@ -11,5 +11,6 @@
 |2026-12-30 22:59|M1 · [PR #1](https://github.com/ComBba/bm-node-kit/pull/1) `291253ce69e792001b5be6f902a0248bb1e084cb`|깨끗한 사본과 [GitHub 검사](https://github.com/ComBba/bm-node-kit/actions/runs/52764873053)에서 전체 시험·모의 빌드|40건 각 종료 0 PASS. 공개 목록 35개, 로컬 이력 3커밋 PASS|공통 계획과 검사. 이전 커밋에서 재현|main 결과 대조|
 |2026-12-30 23:07|M1 · main `25cf232a310e99576c3e89da36cb486350770c04`|병합 트리 대조와 [main 검사](https://github.com/ComBba/bm-node-kit/actions/runs/52766314395)|동일 트리 `1ae56eaf7a35b7089eb4f5620536413b4cdebd8f`, 40건과 모의 빌드 PASS|PR #1 병합분. 복구 시 검증한 트리에서 재생성|후속 검토 항목 재현|
 |2026-12-30 23:12|M1 보완 · 25cf232 기반|이력·대소문자 경로·복합 사유·배선 오류 재현 후 전체 시험|회귀 재현 FAIL(1), 수정 후 50건 PASS(0). Gitleaks 8.30.0·actionlint PASS. 실물 BLOCKED|bmkit/, tests/, defaults/, schema/, tools/public.py, CI와 문서. 문제가 있으면 공개를 멈추고 25cf232에서 재현|보완 PR의 호스팅 검사 확인|
+|2026-12-30 23:21|[PR #2](https://github.com/ComBba/bm-node-kit/pull/2) · d6ebb25 후속|[초기 CI](https://github.com/ComBba/bm-node-kit/actions/runs/52767555609) 50건 PASS 뒤 출력 변이와 공개 검사 누락 재현|수정 전 stdout·stderr 변이가 각 24건 통과해 탐지 FAIL. 검사 복원 후 각 24건 모두 종료 1로 누출 탐지 PASS. 특수문자·접두사·같은 슬롯명 회귀와 복합 판정 포함 정상 59건 PASS(0)|tests/, tools/public.py, bmkit/plan.py. 문제가 있으면 게시 중단 후 합성 입력으로 재현|수정 판본의 전체 이력과 CI 재검사|
 
 재개할 때는 [작업 규칙](AGENTS.md)과 [로드맵](docs/roadmap.md)을 읽고 `git status -sb`, `git rev-parse HEAD`, 해당 PR의 head와 검사 판본을 대조한다. 표의 다음 행동은 마지막 행을 따른다.
