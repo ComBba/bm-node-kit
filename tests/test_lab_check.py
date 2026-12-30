@@ -114,3 +114,16 @@ class LabCheck(unittest.TestCase):
                     stages[::-1], stages + [b"BM_INSTALL_ERROR"], stages + [b"BM_STOP_DISK"]):
             with self.assertRaises(Invalid):
                 self.check.boot_order(b"\n".join(bad))
+
+    def test_ssh_keyscan_banner_is_not_a_second_key_or_persisted(self):
+        data = b"synthetic host"
+        fp = "SHA256:" + base64.b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+        row = b"[127.0.0.1]:23456 " + b"ssh-ed25519 " + base64.b64encode(data) + b"\n"
+        banner = b"# 127.0.0.1:23456 SSH-2.0-OpenSSH_synthetic local\n"
+        self.check.trust(self.root, 23456, banner + row, fp)
+        self.assertEqual((self.root / "known_hosts").read_bytes(), row)
+        self.check.trust(self.root, 23456, row, fp)
+        for wrong in (banner, banner + row*2, b"invalid\n" + row, banner + row + b"other\n"):
+            with self.assertRaises(Invalid):
+                self.check.trust(self.root, 23456, wrong, fp)
+        self.assertEqual((self.root / "known_hosts").read_bytes(), row)

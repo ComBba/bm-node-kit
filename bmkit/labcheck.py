@@ -29,8 +29,12 @@ def serial_id(log):
 
 
 def trust(folder, port, data, expected):
+    # 일부 OpenSSH는 서버 주석도 표준 출력으로 보낸다. 키 한 줄만 신뢰 파일에 남긴다.
+    lines = [line for line in data.splitlines() if not line.startswith(b"# ")]
+    require(len(lines) == 1, "HOST_KEY")
+    data = lines[0] + b"\n"
     row = data.split()
-    require(len(data.splitlines()) == 1 and len(row) == 3 and row[0] == f"[{HOST}]:{port}".encode()
+    require(len(row) == 3 and row[0] == f"[{HOST}]:{port}".encode()
             and row[1] == b"ssh-ed25519", "HOST_KEY")
     try:
         public = base64.b64decode(row[2], validate=True)

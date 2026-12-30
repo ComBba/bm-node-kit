@@ -160,3 +160,22 @@ class Media(unittest.TestCase):
         self.assertNotIn("set -x", late + first)
         self.assertNotIn("BASH_COMMAND", late + first)
         self.assertNotIn("authorized_keys >", late + first)
+
+    def test_firstboot_order_follows_user_and_ssh_stages_without_multi_user_cycle(self):
+        from configparser import ConfigParser
+        from bmkit.validation import ROOT
+        service = ConfigParser(interpolation=None)
+        service.read(ROOT / "builder/bm-firstboot.service")
+        self.assertEqual(service["Install"]["WantedBy"], "multi-user.target")
+        ordered = set(service["Unit"]["After"].split())
+        self.assertIn("ssh.service", ordered)
+        self.assertIn("cloud-init.service", ordered)
+        self.assertIn("ssh.service", service["Unit"]["Requires"].split())
+        # 이 Desktop의 cloud-final은 multi-user.target 다음에야 실행된다.
+        edges = {"multi-user.target": {"bm-firstboot.service"}, "bm-firstboot.service": ordered,
+                 "cloud-final.service": {"multi-user.target"}, "ssh.service": {"cloud-init.service"}}
+        from graphlib import TopologicalSorter
+        order = list(TopologicalSorter(edges).static_order())
+        self.assertLess(order.index("ssh.service"), order.index("bm-firstboot.service"))
+        self.assertLess(order.index("bm-firstboot.service"), order.index("multi-user.target"))
+        self.assertNotIn("cloud-final.service", service["Unit"].get("Wants", "").split())

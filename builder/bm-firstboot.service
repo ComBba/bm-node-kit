@@ -1,7 +1,6 @@
 [Unit]
 Description=BM QEMU first boot checks
-After=cloud-final.service ssh.service
-Wants=cloud-final.service
+After=cloud-init.service ssh.service
 Requires=ssh.service
 
 [Service]
