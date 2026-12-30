@@ -260,6 +260,27 @@ class Evidence(unittest.TestCase):
             path.unlink()
             other.rename(path)
 
+    def test_changed_requires_exact_reason(self):
+        for suffix in ("log", "comparison.json", "writes.json"):
+            (self.folder / ("changed." + suffix)).write_bytes(b"proof")
+        (self.folder / "changed.trace").write_bytes(START + CHECK + CONT + END)
+        reason = self.folder / "changed.reason"
+        proof = self.folder / "changed.nvme.json"
+        with self.assertRaises(FileNotFoundError):
+            nvme.finish(self.folder, "changed", self.digest)
+        for raw in (b"PLAN\n", b"INPUT_CHANGED", b"INPUT_CHANGED\nextra\n"):
+            reason.write_bytes(raw)
+            with self.subTest(raw=raw), self.assertRaisesRegex(Invalid, "^NO_INPUT_CHANGE$"):
+                nvme.finish(self.folder, "changed", self.digest)
+            self.assertFalse(proof.exists())
+        reason.write_bytes(b"INPUT_CHANGED\n")
+        result = nvme.finish(self.folder, "changed", self.digest)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(nvme.review(self.folder, "changed", self.digest), result)
+        reason.write_bytes(b"PLAN\n")
+        with self.assertRaisesRegex(Invalid, "^NO_INPUT_CHANGE$"):
+            nvme.review(self.folder, "changed", self.digest)
+
     def test_paused_denials_require_both_boundaries_and_refuse_late_writes(self):
         for case in ("existing", "replay", "interrupt"):
             for suffix in ("log", "writes.json", "comparison.json"):

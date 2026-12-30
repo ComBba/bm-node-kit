@@ -224,6 +224,19 @@ class Report(unittest.TestCase):
     def reuse(self):
         return self.report.review(self.root, "reuse", self.digest, self.size, installed=self.archive)
 
+    def test_copy_rejects_invalid_install_trace(self):
+        from bmkit import lab, nvme
+        self.reuse_pair()
+        trial = self.root.parent / "trial"
+        destination = trial / "run-reuse"
+        destination.mkdir(parents=True)
+        (self.original.parent / "install.trace").write_bytes(nvme.CHECK)
+        with patch.object(lab, "copy_disk", side_effect=AssertionError("UNVERIFIED_COPY")) as copy_disk:
+            with self.assertRaisesRegex(Invalid, "^TRACE_INCOMPLETE$"):
+                lab.copy_installed(trial, destination, self.digest, installed=self.archive)
+            copy_disk.assert_not_called()
+        self.assertFalse((destination / "blank.raw").exists())
+
     def test_reuse_compares_device_and_inode_together(self):
         records = self.reuse_pair(inode=17)
         stat = Path.stat

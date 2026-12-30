@@ -133,6 +133,7 @@ class Host(unittest.TestCase):
         self.zero = {"target": dict.fromkeys(monitor.WRITES, 0)}
         self.output = io.StringIO()
         self.log = b"Secure boot enabled\nBM_STOP_NO_GRANT\nBM_INSTALL_ERROR\n"
+        self.capacity = Mock(free=16*1024**3)
         self.client, self.server = socket.socketpair()
         self.addCleanup(self.client.close)
         self.addCleanup(self.server.close)
@@ -172,12 +173,14 @@ class Host(unittest.TestCase):
         self.assertFalse((self.folder / "spent").exists())
         self.assertNotIn("GRANTED", self.output.getvalue())
 
-    def execute(self, *, writes=0, change=False):
+    def execute(self, case="missing", *, writes=0, change=False, state="paused", data=b"A"):
+        if case != "missing":
+            self.folder = self.folder.rename(self.root / ("run-" + case))
         disk = self.folder / "blank.raw"
-        disk.write_bytes(b"A")
+        disk.write_bytes(data)
         info = disk.stat()
         (self.root / "receipt.json").write_text(json.dumps({"manifest": self.digest}))
-        (self.folder / "missing.log").write_bytes(self.log)
+        (self.folder / (case + ".log")).write_bytes(self.log)
 
         def shutdown(*_):
             if change:
@@ -185,16 +188,21 @@ class Host(unittest.TestCase):
                 os.utime(disk, ns=(info.st_atime_ns, info.st_mtime_ns))
 
         qmp = Mock()
-        qmp.state.return_value = "prelaunch"
+        qmp.state.side_effect = ["prelaunch", "paused", state]
+
         def checkpoint(path, phase):
-            self.assertEqual(path, self.folder / "missing.trace")
+            self.assertEqual(path, self.folder / (case + ".trace"))
             with path.open("ab") as out:
                 if phase == "start":
                     out.write(nvme.CHECK + nvme.CONTINUE)
-                else:
-                    self.assertEqual(phase, "end")
                     out.write(b"pci_nvme_identify_ctrl identify controller\n"
                               b"pci_nvme_io_cmd cid 2 nsid 0x1 sqid 1 opc 0x2 opname 'NVME_NVM_CMD_READ'\n")
+                elif phase == "before":
+                    out.write(nvme.CHECK)
+                    if case != "interrupt":
+                        out.write(nvme.CONTINUE)
+                else:
+                    self.assertEqual(phase, "end")
                     out.write(nvme.CHECK + nvme.QUIT)
 
         qmp.checkpoint.side_effect = checkpoint
@@ -205,14 +213,16 @@ class Host(unittest.TestCase):
         child = Mock()
         child.wait.return_value = child.poll.return_value = 0
         sockets = [contextlib.nullcontext(s) for s in (probe, self.listener)]
-        with patch.object(lab, "check_space"), patch.object(lab, "preflight", return_value=self.target), \
+        with patch.object(lab.shutil, "disk_usage", return_value=self.capacity), \
+             patch.object(lab, "preflight", return_value=self.target), patch.object(lab, "recheck"), \
              patch.object(lab, "confirm_metadata"), patch.object(lab, "provision", return_value=self.folder), \
              patch.object(lab.socket, "socket", side_effect=sockets), \
              patch.object(lab.subprocess, "Popen", return_value=contextlib.nullcontext(child)) as launch, \
              patch.object(lab, "Monitor", return_value=qmp), \
              patch.object(lab, "wait_for_shutdown", side_effect=shutdown), \
              contextlib.redirect_stdout(self.output):
-            lab.run(self.root, self.root, "node02", self.target["release"], "a"*64, "missing")
+            self.launch = launch
+            lab.run(self.root, self.root, "node02", self.target["release"], "a"*64, case)
         args = launch.call_args.args[0]
         self.assertEqual(args[-len(nvme.arguments()):], nvme.arguments())
 
@@ -227,6 +237,72 @@ class Host(unittest.TestCase):
                          [self.zero, self.zero])
         before, after = json.loads((self.folder / "missing.comparison.json").read_bytes())
         self.assertEqual(before, after)
+
+    def test_run_rejects_wrong_denial(self):
+        self.log = self.log.replace(b"NO_GRANT", b"DISK_USED")
+        with self.assertRaisesRegex(Invalid, "^NO_STOP$"):
+            self.execute()
+        self.assertNotIn("PASS", self.output.getvalue())
+
+    def test_run_interrupt_requires_spent(self):
+        self.log = b"Secure boot enabled\nBM_PAYLOAD_OK\n"
+        with patch.object(lab, "grant", return_value=b"unused") as grant, \
+             self.assertRaisesRegex(Invalid, "^INTERRUPT$"):
+            self.execute("interrupt")
+        grant.assert_called_once()
+        self.assertFalse((self.folder / "spent").exists())
+        self.assertEqual(self.client.recv(128), b"")
+        self.assertNotIn("PASS", self.output.getvalue())
+
+    def test_run_interrupt_requires_payload_even_with_spent(self):
+        self.log = b"Secure boot enabled\n"
+        with patch.object(lab, "untouched"), self.assertRaisesRegex(Invalid, "^INTERRUPT$"):
+            self.execute("interrupt")
+        self.assertEqual((self.folder / "spent").read_text(), self.digest + "\n")
+        self.assertNotIn("PASS", self.output.getvalue())
+
+    def test_run_interrupt_requires_paused(self):
+        self.log = b"Secure boot enabled\nBM_PAYLOAD_OK\n"
+        with patch.object(lab, "untouched"), self.assertRaisesRegex(Invalid, "^INTERRUPT$"):
+            self.execute("interrupt", state="running")
+        self.assertEqual((self.folder / "spent").read_text(), self.digest + "\n")
+        self.assertFalse((self.folder / "interrupt.writes.json").exists())
+        self.assertNotIn("PASS", self.output.getvalue())
+
+    def test_run_accepts_stopped_interrupt_with_payload_and_spent(self):
+        self.log = b"Secure boot enabled\nBM_PAYLOAD_OK\n"
+        with patch.object(lab, "untouched"):
+            self.execute("interrupt")
+        self.assertEqual((self.folder / "spent").read_text(), self.digest + "\n")
+        self.assertEqual(self.client.recv(128), b"")
+        self.assertIn("PASS interrupt", self.output.getvalue())
+
+    def test_run_accepts_existing_with_last_byte_intact(self):
+        self.execute("existing", data=b"-x")
+        self.assertIn("PASS existing", self.output.getvalue())
+        self.assertEqual(self.client.recv(128), b"DENY\n")
+
+    def test_run_existing_requires_last_byte(self):
+        # 전후 내용과 계수는 같지만 기존 데이터 시험의 마지막 표식이 없다.
+        with self.assertRaisesRegex(Invalid, "^DATA$"):
+            self.execute("existing", data=b"x-")
+        self.assertNotIn("PASS", self.output.getvalue())
+
+    def test_run_rechecks_space_after_snapshot(self):
+        snapshot = lab.snapshot
+
+        def consume_space(folder):
+            before = snapshot(folder)
+            self.capacity.free = 0
+            return before
+
+        with patch.object(lab, "snapshot", side_effect=consume_space) as read, \
+             self.assertRaisesRegex(Invalid, "^SPACE$"):
+            self.execute()
+        read.assert_called_once_with(self.folder)
+        self.launch.assert_not_called()
+        self.assertFalse((self.folder / "missing.trace").exists())
+        self.assertNotIn("PASS", self.output.getvalue())
 
     def test_qmp_write_fails_even_if_contents_match(self):
         with self.assertRaisesRegex(Invalid, "^WRITES$"):
