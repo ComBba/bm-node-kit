@@ -67,7 +67,7 @@ set -euo pipefail
 cd /cache
 sha256sum --quiet -c tools.sha256
 for p in *.deb; do dpkg-deb -x "$p" /tmp/tools; done
-export LD_LIBRARY_PATH=/tmp/tools/usr/lib/x86_64-linux-gnu
+export LD_LIBRARY_PATH=/tmp/tools/usr/lib/x86_64-linux-gnu:/tmp/tools/lib/x86_64-linux-gnu
 /tmp/tools/usr/bin/unsquashfs -processors 2 -no-progress -no-xattrs -d /tmp/base minimal.squashfs >&2
 test -s /tmp/base/var/lib/dpkg/status
 tar --numeric-owner -C /tmp/base -cf - .
