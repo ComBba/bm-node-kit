@@ -418,10 +418,20 @@ class Launch(unittest.TestCase):
             original.write_bytes(b"verified data")
             dest = root / "copy.raw"
             with patch.object(self.lab.sys, "platform", "darwin"), \
+                 patch.object(self.lab.shutil, "disk_usage") as usage, \
                  patch("ctypes.CDLL") as library, patch.object(self.lab.subprocess, "run") as cp:
+                # 호스트의 실제 여유 공간과 무관하게 두 중단 지점을 각각 확인한다.
+                usage.return_value.free = 8 * 1024**3 - 1
+                with self.assertRaisesRegex(ValueError, "SPACE"):
+                    self.lab.copy_disk(original, dest)
+                library.assert_not_called()
+                self.assertFalse(dest.exists())
+
+                usage.return_value.free += 1
                 library.return_value.fclonefileat.return_value = -1
                 with self.assertRaisesRegex(ValueError, "CLONE"):
                     self.lab.copy_disk(original, dest)
+                library.return_value.fclonefileat.assert_called_once()
                 cp.assert_not_called()
                 self.assertFalse(dest.exists())
                 self.assertEqual(original.read_bytes(), b"verified data")
