@@ -326,6 +326,10 @@ def run(prepared, firmware, node, release, sha256, case):
     record = load(root / "receipt.json", outside=True)
     target = preflight(root, record, node, release, sha256)
     confirm_metadata(root, record)
+    # 설치로 가용 공간이 줄어든 경우에도 기존 결과를 먼저 구분한다.
+    # 뒤의 배타적 mkdir은 이 검사와 실제 생성 사이의 경합도 막는다.
+    if case == "install" and os.path.lexists(root / "run-install"):
+        raise FileExistsError
     check_space(root, replica=case == "reuse")
     folder = provision(root, external_root(firmware), target, case)
     if case == "reuse":
@@ -405,6 +409,9 @@ def main():
         run(**vars(parser.parse_args()))
     except Invalid as exc:
         print(f"실험 중단 [{exc}]", file=sys.stderr)
+        return 2
+    except FileExistsError:
+        print("실험 중단 [OUTPUT_EXISTS]", file=sys.stderr)
         return 2
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
         print("실험 중단 [LAB]", file=sys.stderr)

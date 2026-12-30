@@ -282,6 +282,43 @@ class Launch(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         self.lab.denial(mode, invalid)
 
+    def test_repeat_preserves_incomplete_output_even_if_free_space_has_fallen(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            run = root / "run-install"
+            run.mkdir()
+            old = run / "blank.raw"
+            old.write_bytes(b"keep the incomplete disk")
+            with patch.object(self.lab, "load", return_value={}), \
+                 patch.object(self.lab, "preflight", return_value=self.target), \
+                 patch.object(self.lab, "confirm_metadata"), \
+                 patch.object(self.lab, "check_space", side_effect=ValueError("SPACE")) as space, \
+                 patch.object(self.lab, "provision") as create:
+                args = root, root, "node02", "noble-r9700-v1", "b"*64, "install"
+                with self.assertRaises(FileExistsError):
+                    self.lab.run(*args)
+                self.assertEqual(old.read_bytes(), b"keep the incomplete disk")
+                run.rename(root / "saved")
+                run.symlink_to(root / "absent")
+                with self.assertRaises(FileExistsError):
+                    self.lab.run(*args)
+                create.assert_not_called()
+                space.assert_not_called()
+
+    def test_cli_reports_output_collision_without_exposing_local_path(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        argv = ["lab", "--prepared", "folder", "--firmware", "firmware", "--node", "node02",
+                "--release", "noble-r9700-v1", "--sha256", "e"*64, "--case", "install"]
+        stderr = io.StringIO()
+        with patch.object(self.lab.sys, "argv", argv), contextlib.redirect_stderr(stderr), \
+             patch.object(self.lab, "run", side_effect=FileExistsError("private-sample")):
+            self.assertEqual(self.lab.main(), 2)
+        self.assertIn("OUTPUT_EXISTS", stderr.getvalue())
+        self.assertNotIn("private-sample", stderr.getvalue())
+
     def test_existing_install_is_never_the_target_of_another_install(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
