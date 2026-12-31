@@ -113,7 +113,7 @@ python3 -B -m bmkit.recovery "$@" --runtime installed
 
 시각은 KST로, 구간은 [단조 시계](https://docs.python.org/3.12/library/time.html#time.monotonic)로 기록한다. `requested_kst`는 VM 실행 요청, `cont_kst`는 정지 상태에서 QMP 실행 재개 요청, `marker_observed_kst`는 관리 프로그램이 직렬 준비 표식을 처음 읽은 시점이다. `ssh_completed_kst`는 신규 SSH에서 게스트 검증 명령이 성공한 시점이다. SFTP 등 추가 검사는 그 뒤에 진행한다. `observed_kst`는 종료 뒤 결과 작성 시각이다. `power_on_to_ssh_seconds`는 가상 시험에서 항상 미측정이다.
 
-아래 값은 2026-12-31에 실행한 이전 가상 판본의 기록이다. 복구 명령은 04:45:14에 시작했다. 개별 실행 요청과 QMP 실행 재개의 절대 시각은 당시 기록하지 않았다. 합계는 기록된 두 구간의 반올림값을 합산했다.
+아래 값은 2026-12-31에 실행한 이전 node02 전용 판본 `244e2c5`의 기록이다. 복구 명령은 04:45:14 KST에 시작했다. 개별 실행 요청과 QMP 실행 재개의 절대 시각은 당시 기록하지 않았다. 합계는 기록된 두 구간의 반올림값을 합산했다.
 
 |회차|QMP 재개→표식 관측(초)|표식 관측→새 명령 성공(초)|두 구간의 합(초)|결과 기록 KST|
 |---|---:|---:|---:|---|
@@ -122,6 +122,22 @@ python3 -B -m bmkit.recovery "$@" --runtime installed
 |3|71.406|8.338|79.744|04:51:40|
 
 세 회차에서 이전 호스트 신원과 `installed` 경로가 유지됐다. 300초 이내 여부는 표식 관측 이후 구간의 반올림 전 값만 비교한다. 전원 투입·실제 유선망 정상화·사설망 연결 시간은 측정하지 않았다. 새 절대 시각 필드와 사본 교체 중단은 합성 시험으로 확인했다.
+
+### 재검사하는 방법
+
+```sh
+PYTHONPATH=tests python3 -B -m unittest -v test_recovery test_ops_flow test_ops test_managed
+```
+
+- 임시 폴더에서 두 도구 판본의 적용·복원을 실행한다. 복원 이력과 게스트의 현재·직전 경로를 세 번 대조한다. 도구 파일이 바뀌면 전송보다 먼저 중단해야 한다. 이전 실행의 디렉터리와 직렬 기록은 새 실행에 쓸 수 없다.
+- 부팅 시험은 QMP·직렬 기록·접속·판본 응답을 합성한다. 두 번째 기동에서 첫 직렬 기록으로 연결되거나 호스트 신원이 바뀌면 첫 결과 한 건만 유지한다. 대기 시간이 300초를 조금 넘으면 반올림한 값이 300초여도 실패한다.
+- 셸 종료 2는 입력·자원·관측·게스트 검증 중단이다. `SPACE`·`MEMORY`면 원본·이전 사본·실패 기록을 모두 유지하고 자원부터 재확인한다. `PENDING`이면 가상 원본의 확정 상태와 재확인 요청부터 확인한다. 실패한 사본을 원본으로 승격하지 않는다.
+- 2026-12-31 KST에 [QEMU 실행 옵션](https://www.qemu.org/docs/master/system/invocation.html)과 [QMP 명령](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html)을 확인했다. `-S`로 정지한 뒤 `cont` 직전에 대상을 재검사한다. 사용자 네트워크는 `restrict=on`과 전용 루프백 SSH 전달 하나만 둔다. `system_powerdown` 명령의 응답과 실제 종료를 구분하려고 `-no-shutdown` 상태에서 `shutdown`을 관측하고 QMP 계수와 자식 종료 코드를 확인한다.
+- 같은 날 [APFS 복제](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/Features/Features.html), [파일 동일성](https://docs.python.org/3.12/library/os.path.html#os.path.samestat), [Linux MemAvailable](https://docs.kernel.org/filesystems/proc.html)과 [자식 프로세스 종료](https://docs.python.org/3.12/library/subprocess.html#subprocess.Popen.terminate)를 확인했다. 공간·메모리 하한은 이 프로젝트의 보수적인 시험 기준이다. 파일 복제 후 공유하는 블록까지 회수할 수 있다고 가정하지 않는다.
+
+### 검증 범위
+
+실행 코드 `b713a65`의 관리 PC와 게스트를 저장소 밖에서 로컬 파이프로 연결한 15건이 통과했다. 합성 진단 두 번 모두 12 PASS·10 BLOCKED(종료 3)였다. 세 포트의 서로 다른 접속 설정과 복원 게스트의 실제 판정 코드를 연결했고 합성 전송 5회에 각각 16 KiB를 대조했다. 복구 확정 후 응답 유실도 주입해 재시도가 활성 경로를 바꾸지 않음을 확인했다. QEMU·네트워크·실행 파일의 응답은 합성이다. 재부팅 실행기의 새 자원 검사·절대 시각·사본 및 신뢰 기록 재확인·복원 이력 비교는 신규 VM에서 실행하지 못했다. 기존 ISO와 스트리밍 추출 결과는 일치했으나 정리 조건 미충족으로 기존 파일을 모두 유지했다. 새 사본의 공간이 부족해 VM 실측은 NOT_RUN이다.
 
 ## 2026-12-31 KST 확인 범위
 
