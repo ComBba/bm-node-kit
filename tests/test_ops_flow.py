@@ -528,3 +528,40 @@ class Workflow(unittest.TestCase):
         with patch.object(ops, "atomic", side_effect=OSError("full")):
             self.cli("rollback", expected=2)
         self.assertEqual(managed.pointer(self.root), "mirror")
+
+    def test_lost_apply_after_rollback_requires_an_explicit_target(self):
+        self.pair()
+        self.cli("rollback")
+        saved = self.stamp(self.history)
+        self.cli("prepare", "mirror")
+
+        def lost(*args, **kwargs):
+            value = self.exchange(*args, **kwargs)
+            if args[3] == "apply":
+                raise ConnectionError("lost")
+            return value
+
+        with patch.object(ops, "remote", side_effect=lost):
+            self.cli("apply", "mirror", expected=2)
+        active = self.stamp(self.root / "state.json")
+        message = self.cli("rollback", expected=2)
+        self.assertEqual(managed.pointer(self.root), "mirror")
+        self.assertEqual(self.stamp(self.root / "state.json"), active)
+        self.assertEqual(self.stamp(self.history), saved)
+        for word in ("RECOVERY_CHANGED", "doctor", "plan --runtime", "prepare", "apply"):
+            self.assertIn(word, message)
+        plan = self.cli("plan", "installed")
+        self.assertNotIn("recovery_check_required", plan)
+        self.assertEqual(self.cli("prepare", "installed")["proposal"], plan)
+        self.assertEqual(self.cli("apply", "installed")["state"]["current"], "installed")
+
+    def test_pending_plan_identifies_same_folder_recovery_without_a_target(self):
+        self.committed_with_journal()
+        pending = self.root / "pending.json"
+        saved = self.stamp(pending)
+        message = self.cli("plan", "mirror", expected=2)
+        for word in ("[PENDING]", "doctor", "같은", "rollback"):
+            self.assertIn(word, message)
+        self.assertNotIn("rollback_target", message)
+        self.assertEqual(self.stamp(pending), saved)
+        self.assertEqual(self.cli("rollback")["action"], "recover")
