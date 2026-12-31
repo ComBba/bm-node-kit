@@ -147,6 +147,95 @@ class Workspace(unittest.TestCase):
             w.install(missing, self.raw)
         self.assertFalse(missing.exists())
 
+    def test_access_and_staging_are_reported_without_publishing(self):
+        self.assertEqual(w.diagnose(self.parent / "missing"), "PARENT_MISSING")
+        stage = self.parent / ".bm-stage-private"
+        stage.mkdir()
+        self.assertEqual(w.diagnose(self.parent), "MISSING+STAGED")
+        self.install()
+        self.assertEqual(w.diagnose(self.parent), "OK+STAGED")
+        (self.project / "note").write_bytes(b"retain")
+        self.assertEqual(w.diagnose(self.parent), "DIFFERENT+STAGED")
+        with self.assertRaises(ValueError):
+            self.install()
+        self.assertEqual((self.project / "note").read_bytes(), b"retain")
+        self.assertTrue(stage.is_dir())
+
+    def test_validate_list_even_with_a_matching_digest(self):
+        altered = w.encode({"other": "synthetic"})
+        with patch.object(w, "DIGEST", hashlib.sha256(altered).hexdigest()), self.assertRaises(ValueError):
+            w.decode(altered)
+
+    def test_verification_checks_file_owner_mode_and_descriptor(self):
+        from types import SimpleNamespace
+        self.install()
+        target = self.project / "bmkit/app.py"
+        original = Path.lstat
+        for change in ({"st_uid": os.geteuid()+1}, {"st_mode": target.stat().st_mode | 0o020},
+                       {"st_ino": target.stat().st_ino+1}):
+            def info(path):
+                data = original(path)
+                if path != target:
+                    return data
+                values = {k: getattr(data, k) for k in
+                          ("st_mode", "st_nlink", "st_uid", "st_size", "st_ino", "st_dev")}
+                return SimpleNamespace(**(values | change))
+
+            with self.subTest(change=change), patch.object(Path, "lstat", info), self.assertRaises(ValueError):
+                self.install()
+
+    def test_files_and_directories_synced_in_publication_order(self):
+        import stat
+        events = []
+        sync, verify, publish = os.fsync, w.verify, w.publish
+
+        def flush(fd):
+            events.append("file" if stat.S_ISREG(os.fstat(fd).st_mode) else "dir")
+            sync(fd)
+
+        def inspect(root):
+            events.append("final" if root == self.project else "stage")
+            verify(root)
+
+        def expose(src, dst):
+            events.append("publish")
+            publish(src, dst)
+
+        with (patch.object(os, "fsync", side_effect=flush), patch.object(w, "verify", side_effect=inspect),
+              patch.object(w, "publish", side_effect=expose)):
+            self.install()
+        self.assertEqual(events, ["file", "file", "stage", "dir", "dir", "dir",
+                                  "publish", "dir", "final"])
+
+    def test_replaced_parent_blocks_publish(self):
+        sync = w.sync
+        old = self.parent / "owned"
+        old.mkdir()
+
+        def change(path):
+            sync(path)
+            if path.name.startswith(".bm-stage-"):
+                old.rename(self.parent / "moved")
+                old.mkdir()
+
+        with (patch.object(w, "sync", side_effect=change), patch.object(w, "publish", side_effect=AssertionError("published")) as publish,
+              self.assertRaises(ValueError)):
+            w.install(old, self.raw)
+        publish.assert_not_called()
+        self.assertEqual(list(old.iterdir()), [])
+
+    def test_linux_exclusive_publish_flag_and_refusal(self):
+        import ctypes
+        import errno
+        import sys
+        with (patch.object(sys, "platform", "linux"), patch.object(ctypes, "CDLL") as libc,
+              patch.object(ctypes, "get_errno", return_value=errno.EEXIST)):
+            libc.return_value.renameat2.return_value = -1
+            with self.assertRaises(FileExistsError):
+                w.publish(self.parent, self.project)
+            libc.return_value.renameat2.assert_called_once_with(
+                -100, os.fsencode(self.parent), -100, os.fsencode(self.project), 1)
+
 
 class Controller(unittest.TestCase):
     def test_only_pinned_list_is_read_and_identity_is_checked(self):
@@ -199,7 +288,7 @@ class Controller(unittest.TestCase):
             for replies in (["OK", "wrong", "OK"], ["OK", "OK", "UNSAFE"]):
                 with self.assertRaises(ValueError):
                     self.transfer(response, replies)
-            with self.assertRaises(subprocess.TimeoutExpired):
+            with self.assertRaisesRegex(ValueError, 'CONFIRM_FAILED'):
                 self.transfer(response, ok, subprocess.TimeoutExpired("sftp", 1))
 
     def test_different_or_partial_receipt_is_not_a_confirmation(self):
@@ -213,3 +302,131 @@ class Controller(unittest.TestCase):
         with patch.object(b, "run") as run, self.assertRaises(SystemExit):
             b.main(["--prepared", ".", "--sha256", "a"*64])
         run.assert_not_called()
+
+    def test_guest_checks_lab_and_grant_before_writing(self):
+        import io
+        import pwd
+        import sys
+        from types import SimpleNamespace
+        data = w.encode(dict.fromkeys(w.FILES, "example"))
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(w, "PARENT", Path(tmp).resolve()),
+              patch.object(w, "DIGEST", hashlib.sha256(data).hexdigest()),
+              patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_name="bmlab")),
+              patch.object(Path, "is_char_device", return_value=True),
+              patch.object(w, "install", return_value="CREATED") as write,
+              patch.object(os, "umask") as mask, patch.object(w, "diagnose", return_value="MISSING"),
+              patch("builtins.print") as output):
+            for node, platform, uid, grant, good in (
+                ("node01", "linux", 1000, "a", False), ("node02", "other", 1000, "a", False),
+                ("node02", "linux", 0, "a", False), ("node02", "linux", 1000, "b", False),
+                ("node02", "linux", 1000, "a", True),
+            ):
+                with (self.subTest(node=node, platform=platform, uid=uid, grant=grant),
+                      patch.object(w.socket, "gethostname", return_value=node),
+                      patch.object(sys, "platform", platform), patch.object(os, "geteuid", return_value=uid),
+                      patch.object(Path, "read_text", side_effect=["QEMU", "LAB-BOARD-02", grant*64]),
+                      patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(data)))):
+                    if not good:
+                        self.assertEqual(w.guest(node, "a"*64), 2)
+                        output.assert_called_once_with("REFUSED")
+                        output.reset_mock()
+                        write.assert_not_called()
+                    else:
+                        w.guest(node, "a"*64)
+                        mask.assert_called_once_with(0o077)
+                        write.assert_called_once_with(w.PARENT, data)
+
+    def test_live_lock_and_changed_input_prevent_new_transfer(self):
+        from bmkit import bootstrap as b
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            folder = parent / "run-install"
+            folder.mkdir()
+            (folder / "known_hosts").write_text("fixture")
+            with (patch.object(b, "connect", return_value=[]) as connect,
+                  patch.object(b, "observed_inputs", side_effect=[({"manifest": "a"*64},), ()]),
+                  patch.object(b, "payload", return_value=b"example"),
+                  patch.object(b, "session") as session, patch.object(b.subprocess, "run") as send):
+                with (b.exclusive(folder), patch.object(b, "transfer") as transfer,
+                      self.assertRaises(BlockingIOError)):
+                    b.run(parent, "a"*64)
+                connect.assert_not_called()
+                transfer.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "INPUT_CHANGED"):
+                    b.run(parent, "a"*64)
+                session.assert_not_called()
+                send.assert_not_called()
+
+    def test_allowlist_and_bad_bytes_stop_before_read_or_send(self):
+        from bmkit import bootstrap as b
+        with patch.object(b, "blob", return_value="") as read, self.assertRaisesRegex(ValueError, "ALLOWLIST"):
+            b.payload()
+        read.assert_called_once_with("PUBLIC.txt")
+        with (patch.object(b, "session", return_value="OK"), patch.object(b.subprocess, "run") as send,
+              self.assertRaises(ValueError)):
+            b.transfer([], "node02", "a"*64, b"short", lambda: None)
+        send.assert_not_called()
+        with patch.object(b.subprocess, "check_output", return_value=b"public") as git:
+            b.blob(w.FILES[0])
+        self.assertIn("--no-replace-objects", git.call_args.args[0])
+
+    def test_cli_reports_only_observed_phase(self):
+        import io
+        import sys
+        from bmkit import bootstrap as b
+        for label, reply, post in (
+            ("BEFORE_SEND", None, False), ("GUEST_REFUSED", subprocess.CalledProcessError(
+                2, "private-synthetic", output=b"REFUSED\n"), False),
+            ("UNCONFIRMED", b"short private-synthetic", False),
+            ("UNCONFIRMED", subprocess.TimeoutExpired("private-synthetic", 1), False),
+            ("CONFIRM_FAILED", b"valid", True),
+        ):
+            data = w.encode(dict.fromkeys(w.FILES, "example"))
+            digest = hashlib.sha256(data).hexdigest()
+
+            def run(*args):
+                if reply is None:
+                    raise ValueError("private-synthetic")
+                return b.transfer([], "node02", "a"*64, data, lambda: None)
+
+            with (self.subTest(label=label), patch.object(b, "run", side_effect=run),
+                  patch.object(w, "DIGEST", digest), patch.object(b.subprocess, "run") as send,
+                  patch.object(b, "session", return_value="OK"),
+                  patch.object(b, "roundtrip", side_effect=OSError("private-synthetic")),
+                  patch.object(sys, "stdout", io.StringIO()) as out,
+                  patch.object(sys, "stderr", io.StringIO()) as err):
+                if isinstance(reply, Exception):
+                    send.side_effect = reply
+                else:
+                    send.return_value.stdout = f"CREATED {w.REVISION} {digest}".encode() if post else reply
+                self.assertEqual(b.main(["--lab", "--prepared", ".", "--sha256", "a"*64]), 2)
+                self.assertIn("[" + label + "]", err.getvalue())
+                self.assertFalse(out.getvalue())
+                for secret in ("private-synthetic", w.REVISION, digest, "a"*64):
+                    self.assertNotIn(secret, err.getvalue())
+
+    def test_guest_refusal_is_not_a_successful_exit(self):
+        import sys
+        result = subprocess.run([sys.executable, "-IB", "-c", Path(w.__file__).read_text(),
+                                 "node01", "private-synthetic"], input=b"", capture_output=True)
+        self.assertEqual(result.stdout, b"REFUSED\n")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, b"")
+
+    def test_output_loss_does_not_claim_a_pre_request_failure(self):
+        import io
+        import sys
+        from bmkit import bootstrap as b
+        with (patch.object(b, "run", return_value={"action": "CREATED"}),
+              patch.object(sys, "stdout") as out, patch.object(sys, "stderr", io.StringIO()) as err):
+            out.write.side_effect = BrokenPipeError
+            self.assertEqual(b.main(["--lab", "--prepared", ".", "--sha256", "a"*64]), 2)
+            self.assertIn("[OUTPUT_FAILED]", err.getvalue())
+
+    def test_argument_error_omits_the_value(self):
+        import io
+        import sys
+        from bmkit import bootstrap as b
+        with patch.object(sys, "stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
+            b.main(["--lab", "--prepared", ".", "--sha256", "a"*64, "private-synthetic"])
+        self.assertNotIn("private-synthetic", err.getvalue())

@@ -97,7 +97,21 @@ def connection_error(error):
     return None
 
 
+WORK_STATES = {"PARENT_MISSING", "MISSING", "OK", "DIFFERENT",
+               "MISSING+STAGED", "OK+STAGED", "DIFFERENT+STAGED"}
+
+
 def report(node, results, previous, now, failures=None):
+    work = results.get("workdir")
+    deployment, stage = "NOT_RUN", None
+    if isinstance(work, str):
+        require(work in WORK_STATES, "PROBES")
+        state = work.removesuffix("+STAGED")
+        if state != "PARENT_MISSING":
+            stage = work.endswith("+STAGED")
+        if state in ("OK", "DIFFERENT"):
+            deployment = "MATCH" if state == "OK" else "DIFFERENT"
+        results = results | {"workdir": True if deployment != "NOT_RUN" else None}
     hardware = expected(node)
     timestamp(now)
     require(set(results) <= PROBES.keys() and "host_id" in results
@@ -123,6 +137,10 @@ def report(node, results, previous, now, failures=None):
             status, reason = "BLOCKED", "PROJECT_REQUIRED"
         checks[key] = {"status": status, "reason": "OK" if value else reason,
                        "last_ok_kst": now if value and not changed else previous.get(key)}
+    access = checks["workdir"]
+    if work == "PARENT_MISSING":
+        access["reason"] = "PARENT_REQUIRED"
+    access.update(deployment=deployment, staging_present=stage)
     for key, reason in BLOCKERS.items():
         checks[key] = {"status": "BLOCKED", "reason": reason, "last_ok_kst": None}
     passed = set(results) == PROBES.keys() and False not in results.values()
@@ -135,7 +153,8 @@ def history(path, manifest):
     if not path.exists() and not path.is_symlink():
         return {}
     data = load(path, outside=True)
-    require(isinstance(data, dict) and set(data) == {"manifest", "success"}
+    require(isinstance(data, dict) and set(data) in ({"manifest", "success"},
+                                                        {"manifest", "success", "workdir_policy"})
             and data["manifest"] == manifest and isinstance(data["success"], dict), "HISTORY")
     success = data["success"]
     # 초기 실험에서 orca_runtime은 Node 보관본만 확인했다.
@@ -143,7 +162,12 @@ def history(path, manifest):
         require("node_mirror" not in success, "HISTORY")
         success["node_mirror"] = success.pop("orca_runtime")
     require(set(success) <= PROBES.keys(), "HISTORY")
-    return {key: timestamp(value) for key, value in success.items()}
+    validated = {key: timestamp(value) for key, value in success.items()}
+    if "workdir_policy" not in data:
+        validated.pop("workdir", None)
+    else:
+        require(data["workdir_policy"] == "access-v1", "HISTORY")
+    return validated
 
 
 def atomic(path, data):
@@ -169,7 +193,8 @@ def atomic(path, data):
 def save(path, manifest, result):
     local = {key: timestamp(row["last_ok_kst"]) for key, row in result["checks"].items()
              if key in PROBES and row["last_ok_kst"]}
-    atomic(path, json.dumps({"manifest": manifest, "success": local}, sort_keys=True).encode())
+    atomic(path, json.dumps({"manifest": manifest, "success": local,
+                             "workdir_policy": "access-v1"}, sort_keys=True).encode())
 
 
 def guest_identity(node):
@@ -217,7 +242,7 @@ def checks(config, node, release):
 
     def workspace():
         work = session(config, WORKDIR)
-        return None if work == "MISSING" else work == "OK"
+        return work if work in WORK_STATES else False
 
     yield "workdir", workspace
     state = """tailscale status --json | python3 -IB -c 'import json,sys

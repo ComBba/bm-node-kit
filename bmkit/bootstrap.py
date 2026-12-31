@@ -30,24 +30,42 @@ def payload():
     return raw
 
 
+ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError)
+
+
+class DeploymentError(ValueError):
+    """확인 가능한 단계만 표시하고 원격 응답 원문을 숨긴다."""
+
+
 def transfer(config, node, manifest, raw, guard):
     guard()
     require(session(config, guest_identity(node)) == "OK", "IDENTITY")
     guard()
     workspace.decode(raw)
     cmd = WORKDIR + " " + shlex.join([node, manifest])
-    response = subprocess.run(["ssh", *config, "-T", DEST, cmd], input=raw, capture_output=True,
-                              check=True, timeout=120)
-    fields = response.stdout.decode().split()
-    require(len(fields) == 3 and fields[0] in ("CREATED", "UNCHANGED")
-            and fields[1:] == [workspace.REVISION, workspace.DIGEST], "RESPONSE")
-    guard()
-    require(session(config, guest_identity(node)) == "OK", "IDENTITY")
-    guard()
-    require(session(config, WORKDIR) == "OK", "WORKSPACE")
-    guard()
-    roundtrip(config)
-    guard()
+    try:
+        response = subprocess.run(["ssh", *config, "-T", DEST, cmd], input=raw, capture_output=True,
+                                  check=True, timeout=120)
+        fields = response.stdout.decode().split()
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 2 and exc.stdout == b"REFUSED\n":
+            raise DeploymentError("GUEST_REFUSED") from exc
+        raise DeploymentError("UNCONFIRMED") from exc
+    except ERRORS as exc:
+        raise DeploymentError("UNCONFIRMED") from exc
+    if (len(fields) != 3 or fields[0] not in ("CREATED", "UNCHANGED")
+            or fields[1:] != [workspace.REVISION, workspace.DIGEST]):
+        raise DeploymentError("UNCONFIRMED")
+    try:
+        guard()
+        require(session(config, guest_identity(node)) == "OK", "IDENTITY")
+        guard()
+        require(session(config, WORKDIR) in ("OK", "OK+STAGED"), "WORKSPACE")
+        guard()
+        roundtrip(config)
+        guard()
+    except ERRORS as exc:
+        raise DeploymentError("CONFIRM_FAILED") from exc
     return {"action": fields[0], "revision": workspace.REVISION, "sha256": workspace.DIGEST,
             "files": len(workspace.FILES), "sftp": True, "fresh_ssh": True, "physical": False}
 
@@ -67,18 +85,38 @@ def run(prepared, sha256):
         return transfer(config, "node02", inputs[0]["manifest"], payload(), guard)
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "[BEFORE_SEND] 인수를 확인하세요.\n")
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser = Parser(allow_abbrev=False)
     parser.add_argument("--lab", action="store_true", required=True)
     parser.add_argument("--prepared", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(run(args.prepared, args.sha256), sort_keys=True))
-        return 0
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
-        print("작업 폴더 확인 중단 [WORKSPACE] · doctor와 기존 내용을 먼저 확인하세요.", file=sys.stderr)
-        return 2
+        result = run(args.prepared, args.sha256)
+    except DeploymentError as exc:
+        phase = str(exc)
+    except ERRORS:
+        phase = "BEFORE_SEND"
+    else:
+        try:
+            print(json.dumps(result, sort_keys=True), flush=True)
+            return 0
+        except OSError:
+            phase = "OUTPUT_FAILED"
+    messages = {
+        "OUTPUT_FAILED": "확인 결과 출력에 실패했습니다. doctor부터 확인하세요.",
+        "BEFORE_SEND": "배치 요청 전 중단 · 입력과 신원을 확인하세요.",
+        "GUEST_REFUSED": "게스트가 쓰기 전에 거부했습니다. 상위와 기존 내용을 확인하세요.",
+        "UNCONFIRMED": "요청 결과를 확인할 수 없습니다. doctor부터 확인하세요.",
+        "CONFIRM_FAILED": "배치 응답 이후 재검증에 실패했습니다. doctor부터 확인하세요.",
+    }
+    print(f"[{phase}] {messages[phase]}", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

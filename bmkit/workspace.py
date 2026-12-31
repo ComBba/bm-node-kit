@@ -71,18 +71,31 @@ def verify(root):
     decode(encode(files))
 
 
-def status(parent):
+def diagnose(parent):
+    """접근성, 고정 목록 일치, 준비 경로 존재를 원격 이름 노출 없이 구분한다."""
     try:
         if not os.path.lexists(parent):
-            return "MISSING"
+            return "PARENT_MISSING"
         directory(parent)
+        suffix = "+STAGED" if any(p.name.startswith(".bm-stage-") for p in parent.iterdir()) else ""
         project = parent / "bm-setup"
         if not os.path.lexists(project):
-            return "MISSING"
-        verify(project)
-        return "OK"
+            return "MISSING" + suffix
+        directory(project)
+        try:
+            verify(project)
+        except (OSError, ValueError, RuntimeError):
+            return "DIFFERENT" + suffix
+        return "OK" + suffix
     except (OSError, ValueError, RuntimeError):
         return "UNSAFE"
+
+
+def status(parent):
+    value = diagnose(parent).removesuffix("+STAGED")
+    if value in ("MISSING", "PARENT_MISSING"):
+        return "MISSING"
+    return "OK" if value == "OK" else "UNSAFE"
 
 
 def publish(src, dest):
@@ -136,7 +149,7 @@ def install(parent, raw):
     return "CREATED"
 
 
-def guest(node, manifest):
+def request(node, manifest):
     import pwd
 
     check(node == "node02" and sys.platform == "linux" and os.geteuid() != 0
@@ -146,12 +159,24 @@ def guest(node, manifest):
           and Path("/dev/virtio-ports/org.bmkit.lab").is_char_device()
           and Path("/opt/bm/grant").read_text().strip() == manifest)
     os.umask(0o077)
-    result = install(PARENT, sys.stdin.buffer.read(LIMIT + 1))
+    raw = sys.stdin.buffer.read(LIMIT + 1)
+    decode(raw)
+    check(diagnose(PARENT).removesuffix("+STAGED") in ("OK", "MISSING"))
+    return raw
+
+
+def guest(node, manifest):
+    try:
+        raw = request(node, manifest)
+    except (OSError, ValueError, RuntimeError, KeyError):
+        print("REFUSED")
+        return 2
+    result = install(PARENT, raw)
     print(result, REVISION, DIGEST)
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 1:
-        print(status(PARENT))
+        print(diagnose(PARENT))
     else:
-        guest(*sys.argv[1:])
+        sys.exit(guest(*sys.argv[1:]))

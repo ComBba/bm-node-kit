@@ -208,7 +208,7 @@ class Doctor(unittest.TestCase):
         self.assertEqual(work.read_text(), "untouched")
         work.unlink()
         work.mkdir(mode=0o700)
-        self.assertEqual(run(), "UNSAFE")
+        self.assertEqual(run(), "DIFFERENT")
         self.assertEqual(list(work.iterdir()), [])
         self.assertEqual(work.stat().st_uid, os.getuid())
 
@@ -562,3 +562,34 @@ class Doctor(unittest.TestCase):
             self.assertEqual(str(failure.exception), "PROVENANCE")
             connect.assert_not_called()
         self.assertEqual(list(other.iterdir()), [])
+
+    def test_workspace_comparison_is_independent_of_access_and_stage(self):
+        for token, access, match, stage, rc in (
+            ("OK", "PASS", "MATCH", False, 3),
+            ("OK+STAGED", "PASS", "MATCH", True, 3),
+            ("DIFFERENT", "PASS", "DIFFERENT", False, 3),
+            ("DIFFERENT+STAGED", "PASS", "DIFFERENT", True, 3),
+            ("MISSING+STAGED", "BLOCKED", "NOT_RUN", True, 3),
+            ("PARENT_MISSING", "BLOCKED", "NOT_RUN", None, 3),
+            ("UNSAFE", "FAIL", "NOT_RUN", None, 1),
+        ):
+            with self.subTest(token=token), patch.object(self.ops, "session", return_value=token):
+                probe = dict(self.ops.checks([], self.node, "noble-r9700-v1"))["workdir"]
+                result, actual = self.ops.report(self.node, self.success | {"workdir": probe()}, {}, self.now)
+                check = result["checks"]["workdir"]
+                self.assertEqual(actual, rc)
+                self.assertEqual(check["status"], access)
+                self.assertEqual(check["deployment"], match)
+                self.assertIs(check["staging_present"], stage)
+                if token == "PARENT_MISSING":
+                    self.assertEqual(check["reason"], "PARENT_REQUIRED")
+
+    def test_workdir_history_is_bound_to_the_new_access_policy(self):
+        path = self.folder / "last-good.json"
+        old = {"manifest": self.manifest, "success": {"sftp": self.now, "workdir": self.now}}
+        path.write_text(json.dumps(old))
+        self.assertEqual(self.ops.history(path, self.manifest), {"sftp": self.now})
+        self.assertEqual(json.loads(path.read_text()), old)
+        result, _ = self.ops.report(self.node, self.success, {}, self.now)
+        self.ops.save(path, self.manifest, result)
+        self.assertEqual(self.ops.history(path, self.manifest)["workdir"], self.now)
