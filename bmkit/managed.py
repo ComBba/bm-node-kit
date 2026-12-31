@@ -230,9 +230,12 @@ def change(root, manifest, mode, profile, before, approve):
             stage.rename(root)
             sync_dir(root.parent)
     with exclusive(root):
-        drained(root)
-        recover(root, manifest)
-        check(inspect(root, manifest) == before, "STALE")
+        def ready():
+            # 계획 조회 뒤 새로 생긴 미완료 기록은 명시적 복구에서만 처리한다.
+            drained(root)
+            check(inspect(root, manifest) == before, "STALE")
+
+        ready()
         if mode == "rollback":
             directory(root / profile)
 
@@ -243,6 +246,8 @@ def change(root, manifest, mode, profile, before, approve):
 
         verify_fallback()
         ensure_tools(root, profile)
+        # 아카이브 검사나 복사 중에 작업이 들어왔으면 활성 링크를 건드리지 않는다.
+        ready()
 
         def confirm():
             check(approve(profile) is True, "PROBE")

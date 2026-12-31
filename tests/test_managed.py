@@ -126,6 +126,62 @@ class Managed(unittest.TestCase):
         self.assertEqual(self.state(), new)
         self.assertEqual(os.readlink(self.root / "active"), "mirror")
 
+    @staticmethod
+    def stamp(path):
+        info = path.lstat()
+        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+    def test_new_pending_record_between_plan_and_lock_requires_explicit_recovery(self):
+        from unittest.mock import Mock
+
+        self.change()
+        before = self.state()
+        after = {"current": "mirror", "previous": "installed"}
+        self.install(self.root, "mirror")
+        pending = self.root / "pending.json"
+        self.m.persist(pending, self.manifest, {"old": before, "new": after})
+        self.m.switch(self.root, "mirror")
+        files = (self.root / "active", self.root / "state.json", pending)
+        snapshot = [self.stamp(p) for p in files]
+        probe = Mock(return_value=True)
+        with self.assertRaisesRegex(ValueError, "PENDING"):
+            self.change("mirror", probe, before=before)
+        probe.assert_not_called()
+        self.assertEqual(snapshot, [self.stamp(p) for p in files])
+        self.assertEqual(self.m.pointer(self.root), "mirror")
+        with patch.object(self.m, "guest_home", return_value=self.root), \
+             patch.object(self.m, "verify_tools", side_effect=self.check_fixture):
+            reply = self.m.execute({"command": "recover", "manifest": self.manifest})
+        self.assertEqual(reply, {"state": before})
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.m.pointer(self.root), "installed")
+
+    def test_late_job_or_changed_record_before_switch_never_activates_the_target(self):
+        for name in ("jobs/active", "accepting", "state.json", "pending.json"):
+            with self.subTest(name=name):
+                self.root = self.home / name.replace("/", "-")
+                self.change()
+                before = self.state()
+                active = self.stamp(self.root / "active")
+                path = self.root / name
+
+                def prepare(root, profile):
+                    self.install(root, profile)
+                    path.write_bytes(b"foreign-data")
+
+                with patch.object(self.m, "ensure_tools", side_effect=prepare), \
+                     patch.object(self.m, "verify_tools", side_effect=self.check_fixture), \
+                     patch.object(self.m, "switch", wraps=self.m.switch) as switch, \
+                     patch.object(self.m, "follow_up", return_value=True) as probe:
+                    with self.assertRaises(ValueError):
+                        self.m.change(self.root, self.manifest, "apply", "mirror", before, probe)
+                    switch.assert_not_called()
+                    probe.assert_not_called()
+                self.assertEqual(active, self.stamp(self.root / "active"))
+                self.assertEqual(path.read_bytes(), b"foreign-data")
+                if name != "pending.json":
+                    self.assertFalse((self.root / "pending.json").exists())
+
     def test_running_job_open_queue_and_concurrent_writer_block_changes(self):
         self.change()
         for path in (self.root / "jobs/active", self.root / "accepting"):
