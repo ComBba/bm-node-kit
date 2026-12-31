@@ -287,8 +287,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(reply["action"], "recover")
         self.assertTrue(plan["recovery_check_required"])
         self.assertNotIn("recovery_check_required", self.cli("plan", "mirror"))
-        # 새 확인이 성공한 다음부터는 일반적인 이전 버전 복원을 다시 요청할 수 있다.
-        self.assertEqual(self.cli("rollback")["state"]["current"], "installed")
+        self.assertEqual(self.cli("rollback")["state"]["current"], "mirror")
 
     def test_repeated_failures_and_interrupted_recheck_keep_the_confirmed_tool(self):
         self.reconnect_failure()
@@ -463,7 +462,7 @@ class Workflow(unittest.TestCase):
             result = self.cli("rollback")
         self.assertEqual(result["action"], "recover")
         self.assertEqual(result["state"]["current"], "mirror")
-        self.assertEqual(self.cli("rollback")["state"]["current"], "installed")
+        self.assertEqual(self.cli("rollback")["state"]["current"], "mirror")
 
     def test_rollback_history_failure_after_commit_does_not_toggle(self):
         self.pair()
@@ -518,6 +517,11 @@ class Workflow(unittest.TestCase):
         managed.persist(pending, self.record["manifest"], {"old": goal, "new": before})
         keep = self.stamp(pending)
         self.cli("rollback", expected=2)
+        # 실제 전송 계층은 게스트의 알려진 오류를 Invalid로 변환한다.
+        with patch.object(ops, "remote", side_effect=ops.Invalid("JOURNAL")):
+            message = self.cli("rollback", expected=2)
+        for word in ("[JOURNAL]", "plan", "doctor"):
+            self.assertIn(word, message)
         self.assertEqual(self.stamp(pending), keep)
         managed.persist(pending, self.record["manifest"], {"old": before, "new": goal})
         self.assertEqual(self.cli("rollback")["state"], before)
@@ -565,3 +569,105 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("rollback_target", message)
         self.assertEqual(self.stamp(pending), saved)
         self.assertEqual(self.cli("rollback")["action"], "recover")
+
+    def test_recover_confirmed_before_lost_output_does_not_switch_back(self):
+        expected = self.committed_with_journal()
+        with patch("builtins.print", side_effect=SystemExit(77)), self.assertRaises(SystemExit):
+            self.cli("rollback")
+        self.assertEqual(json.loads(self.history.read_bytes())["result"]["action"], "recover")
+        self.assertIsNone(ops.recovery_check(self.folder / "recovery-check.json", self.record))
+        self.assertFalse((self.root / "pending.json").exists())
+        saved = self.stamp(self.root / "state.json")
+        for _ in range(2):
+            self.assertEqual(self.cli("rollback")["state"], expected)
+            self.assertEqual(self.stamp(self.root / "state.json"), saved)
+        self.cli("plan", "installed")
+        self.cli("prepare", "installed")
+        self.assertEqual(self.cli("apply", "installed")["state"]["current"], "installed")
+
+    def test_first_install_has_no_rollback_target_or_new_request(self):
+        self.cli("prepare", "installed")
+        self.cli("apply", "installed")
+        with patch.object(ops, "remote", side_effect=self.exchange) as send:
+            message = self.cli("rollback", expected=2)
+        self.assertIn("[NO_BACKUP]", message)
+        self.assertEqual([c.args[3] for c in send.call_args_list], ["plan"])
+        self.assertFalse((self.folder / "recovery-check.json").exists())
+
+    def test_marker_cannot_observe_a_third_pair(self):
+        marker = self.folder / "recovery-check.json"
+        request = {"rollback_from": {"current": "mirror", "previous": "installed"},
+                   "observed": {"current": "installed", "previous": None}}
+        marker.write_bytes(ops.encode_result(self.record, {"recheck": request}))
+        before = self.stamp(marker)
+        with self.assertRaisesRegex(ops.Invalid, "RECOVERY_RECORD"):
+            ops.recovery_check(marker, self.record)
+        self.assertEqual(self.stamp(marker), before)
+
+    def test_request_changed_during_result_write_is_not_cleared(self):
+        self.pair()
+        marker = self.folder / "recovery-check.json"
+        concurrent = ops.encode_result(self.record, {"recheck": "requested"})
+
+        def replace(path, data):
+            doctor.atomic(path, data)
+            if path == self.history:
+                doctor.atomic(marker, concurrent)
+
+        with patch.object(ops, "atomic", side_effect=replace):
+            self.assertIn("[RECOVERY_CHANGED]", self.cli("rollback", expected=2))
+        self.assertEqual(marker.read_bytes(), concurrent)
+
+    def test_ordinary_rollback_recheck_blocks_new_preparation_and_application(self):
+        self.lost_rollback()
+        saved = self.stamp(self.history)
+        for action in ("prepare", "apply"):
+            self.assertIn("[RECOVERY]", self.cli(action, "mirror", expected=2))
+            self.assertEqual(self.stamp(self.history), saved)
+
+    def test_observed_recheck_cannot_consume_a_new_pending_record(self):
+        self.lost_rollback()
+        self.transfer.side_effect = ConnectionError("synthetic")
+        self.assertIn("[RECOVERY]", self.cli("rollback", expected=2))
+        self.transfer.side_effect = None
+        marker = self.folder / "recovery-check.json"
+        request = ops.recovery_check(marker, self.record)
+        goal = ops.reversed_pair(request["rollback_from"])
+        self.assertEqual(request["observed"], goal)
+        pending = self.root / "pending.json"
+        managed.persist(pending, self.record["manifest"], {"old": request["rollback_from"], "new": goal})
+        saved = self.stamp(pending), self.stamp(marker)
+        self.assertIn("[RECOVERY_CHANGED]", self.cli("rollback", expected=2))
+        self.assertEqual((self.stamp(pending), self.stamp(marker)), saved)
+
+    def test_changed_history_points_to_both_checks(self):
+        self.pair()
+
+        def change(*args, **kwargs):
+            result = self.exchange(*args, **kwargs)
+            saved = json.loads(self.history.read_bytes())["result"]
+            saved["observed_kst"] = "2025-01-01T00:00:00+09:00"
+            doctor.atomic(self.history, ops.encode_result(self.record, saved))
+            return result
+
+        with patch.object(ops, "remote", side_effect=change):
+            message = self.cli("rollback", expected=2)
+        for word in ("[HISTORY_CHANGED]", "plan", "doctor"):
+            self.assertIn(word, message)
+
+    def test_recovered_pair_changed_by_another_controller_is_not_accepted(self):
+        original = self.committed_with_journal()
+        self.assertEqual(self.cli("rollback")["action"], "recover")
+        marker = self.folder / "recovery-check.json"
+        saved = self.stamp(self.history), self.stamp(marker)
+        # 다른 관리 PC의 정상 적용을 게스트 경계에서 수행한다.
+        changed = self.exchange([], "node02", self.record["manifest"], "apply",
+                                "installed", original)
+        self.assertEqual(changed, ops.reversed_pair(original))
+        state = self.stamp(self.root / "state.json")
+        message = self.cli("rollback", expected=2)
+        for word in ("[RECOVERY_CHANGED]", "plan", "doctor"):
+            self.assertIn(word, message)
+        self.assertEqual(self.stamp(self.root / "state.json"), state)
+        self.assertEqual((self.stamp(self.history), self.stamp(marker)), saved)
+        self.assertEqual(self.cli("plan", "mirror")["current"], "installed")
