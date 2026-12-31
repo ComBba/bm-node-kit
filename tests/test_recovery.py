@@ -213,6 +213,49 @@ class Recovery(unittest.TestCase):
                 r.run(root, "node02", "noble-r9700-v1", "f"*64, "installed")
         self.assertEqual(observed, [None, first, first])
 
+    def test_reboot_is_bound_to_the_same_inputs_and_final_installation_snapshot(self):
+        from bmkit import ops
+        r = self.recovery
+        target = "node02"
+        release = "noble-r9700-v1"
+        record = {"manifest": "b"*64, "plan": "a"*64, "image": "f"*64}
+        state = {"current": "installed", "previous": "mirror"}
+        saved = ops.confirmed("rollback", target, release, state, "2026-12-31T02:00:00+09:00")
+        failures = {"target": "SCOPE", "key": "KEY_PAIR", "history": "HISTORY_CHANGED",
+                    "receipt": "PROVENANCE", "disk": "POST_INSTALL", "late": "TIMING"}
+        for case, reason in failures.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                source = self.prior(root).parent
+                receipt = root / "receipt.json"
+                receipt.write_text(json.dumps(record))
+                if case == "disk":
+                    # 복제 단계를 대신하므로 종료 직후의 마지막 내용 대조만 실패시킨다.
+                    (source / "blank.raw").write_bytes(b"different")
+
+                def copy(*args):
+                    if case == "history":
+                        (source / "last-operation.json").write_bytes(ops.encode_result(record, saved))
+                    if case == "receipt":
+                        receipt.write_text(json.dumps(record | {"image": "c"*64}))
+                    return root / ("run-recovery-" + "a"*16)
+
+                def boot(*args):
+                    return {"verified_state": state, "within_5_minutes_after_marker":
+                            not (case == "late" and args[3] == 2)}
+
+                hardware = r.expected("node01") if case == "target" else self.target
+                with (patch.object(r, "preflight", return_value=hardware), patch.object(r, "confirm_metadata"),
+                      patch.object(r, "client_identity", side_effect=[None, Invalid("KEY_PAIR")]
+                                   if case == "key" else None),
+                      patch.object(r, "check_space"), patch.object(r, "copy_identity"),
+                      patch.object(r, "clone", side_effect=copy) as clone,
+                      patch.object(r, "boot", side_effect=boot) as started):
+                    with self.assertRaisesRegex(Invalid, reason):
+                        r.run(root, target, release, record["image"], "installed")
+                    self.assertEqual(clone.call_count, int(case != "target"))
+                    self.assertEqual(started.call_count, 3 if case in ("disk", "late") else 0)
+
     def test_replica_space_before_clone_and_again_before_every_reboot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -333,11 +376,15 @@ class Recovery(unittest.TestCase):
                 self.recovery.measure(*bad)
 
     def test_reconnect_rechecks_guest_before_other_commands(self):
-        with patch.object(self.recovery, "session", return_value="mismatch"), \
-             patch.object(self.recovery, "roundtrip") as copy:
-            with self.assertRaises(Invalid):
-                self.recovery.check_access([], "node02", "a"*64, "installed", guard=lambda: None, prior=None)
-            copy.assert_not_called()
+        r = self.recovery
+        for rows, reason in ((["bad", "OK"], "IDENTITY"), (["OK", "bad"], "TOOLS")):
+            with self.subTest(reason=reason), patch.object(r, "session", side_effect=rows) as ssh, \
+                 patch.object(r, "roundtrip") as copy, patch.object(r, "remote") as verify:
+                with self.assertRaisesRegex(Invalid, reason):
+                    r.check_access([], "node02", "a"*64, "installed", guard=lambda: None, prior=None)
+                self.assertEqual(ssh.call_count, 1 if reason == "IDENTITY" else 2)
+                verify.assert_not_called()
+                copy.assert_not_called()
 
     def test_recovery_must_refuse_unfinished_install_before_copying(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -499,7 +546,12 @@ class Recovery(unittest.TestCase):
         from unittest.mock import MagicMock
         from bmkit.monitor import WRITES
 
-        for replace in ("prelaunch", "space", "shutdown", "before-cont", "serial", "access", "pre-io", None):
+        failures = {"prelaunch": "REPLACED", "space": "SPACE", "shutdown": "REPLACED",
+                    "before-cont": "SPACE", "pre-io": "INITIAL_IO", "serial": "SERIAL",
+                    "access": "HOST_ID", "firmware": "DIGEST", "before-launch": "REPLACED",
+                    "monitor": "QMP", "late-install": "REINSTALL", "exit": "QEMU_EXIT",
+                    "final-key": "HOST_ID"}
+        for replace in (*failures, None):
             with self.subTest(replace=replace), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp).resolve()
                 self.prior(root)
@@ -526,24 +578,34 @@ class Recovery(unittest.TestCase):
                     child = MagicMock()
                     child.__enter__.return_value = child
                     child.poll.return_value = 0
-                    child.wait.return_value = 0
+                    child.wait.return_value = 7 if replace == "exit" else 0
                     if replace == "prelaunch":
                         copies[0] += 1
                     return child
 
                 def monitor(child):
                     instance = MagicMock()
-                    instance.state.side_effect = ["prelaunch", "running", "shutdown"]
+                    initial = "running" if replace == "monitor" else "prelaunch"
+                    instance.state.side_effect = [initial, "running", "shutdown"]
                     instance.snapshot.side_effect = [after if replace == "pre-io" else before, after]
                     def execute(command):
                         calls.append(command)
-                        if replace == "shutdown" and command == "quit":
-                            copies[0] += 1
+                        if command == "quit":
+                            if replace == "shutdown":
+                                copies[0] += 1
+                            if replace == "late-install":
+                                with (folder / "restart-1.log").open("ab") as f:
+                                    f.write(b"BM_INSTALL_ERROR\n")
+                            if replace == "final-key":
+                                record = next(root.glob("reconnect-*/known_hosts"))
+                                record.write_bytes(record.read_bytes().replace(b"dGVzdA==", b"b3RoZXI="))
                     instance.call.side_effect = execute
                     return instance
 
                 def capacity(path, *, replica, extra=0):
                     self.assertTrue(replica)
+                    if path == folder and replace == "before-launch" and not launch.called:
+                        copies[0] += 1
                     if path == folder and (replace == "space" or (replace == "before-cont" and launch.called)):
                         raise Invalid("SPACE")
 
@@ -559,7 +621,8 @@ class Recovery(unittest.TestCase):
                 with (patch.object(r, "preflight", return_value=self.target),
                       patch.object(r, "load", return_value={"manifest": "b"*64}),
                       patch.object(r, "client_identity"), patch.object(r, "confirm_metadata"),
-                      patch.object(r, "clone", return_value=folder), patch.object(r, "check_blob"),
+                      patch.object(r, "clone", return_value=folder),
+                      patch.object(r, "check_blob", side_effect=Invalid("DIGEST") if replace == "firmware" else None),
                       patch.object(r, "copy_identity", side_effect=lambda path: copies[0]),
                       patch.object(r, "check_space", side_effect=capacity), patch.object(r, "Monitor", side_effect=monitor),
                       patch.object(r.socket, "socket") as sock,
@@ -571,9 +634,7 @@ class Recovery(unittest.TestCase):
                       patch.object(r.sys, "stdout", new_callable=io.StringIO) as output):
                     sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 23456)
                     if replace:
-                        expected = {"before-cont": "SPACE", "space": "SPACE", "pre-io": "INITIAL_IO",
-                                    "serial": "SERIAL", "access": "HOST_ID"}.get(replace, "REPLACED")
-                        with self.assertRaisesRegex(Invalid, expected):
+                        with self.assertRaisesRegex(Invalid, failures[replace]):
                             r.run(root, "node02", "noble-r9700-v1", "f"*64)
                         if replace in ("serial", "access"):
                             self.assertEqual(launch.call_count, 2)
@@ -582,9 +643,9 @@ class Recovery(unittest.TestCase):
                             self.assertEqual(list(folder.glob("*.json")), [folder / "restart-1.json"])
                             self.assertFalse((folder / "restart-3.log").exists())
                             continue
-                        if replace == "space":
+                        if replace in ("space", "firmware", "before-launch"):
                             launch.assert_not_called()
-                        if replace in ("space", "prelaunch", "before-cont", "pre-io"):
+                        if replace in ("space", "prelaunch", "before-cont", "pre-io", "monitor"):
                             self.assertNotIn("cont", calls)
                             sftp.assert_not_called()
                         self.assertEqual(output.getvalue(), "")
@@ -634,7 +695,8 @@ class Recovery(unittest.TestCase):
                       patch.object(r, "clone", side_effect=clone) as create,
                       patch.object(r, "copy_identity", return_value=(1, 2)),
                       patch.object(r, "check_space"),
-                      patch.object(r, "boot", return_value={"within_5_minutes_after_marker": True}) as boot):
+                      patch.object(r, "boot", return_value={"within_5_minutes_after_marker": True,
+                                                           "verified_state": {"current": None, "previous": None}}) as boot):
                     with self.assertRaises((Invalid, OSError)):
                         r.run(root, "node02", "noble-r9700-v1", "f"*64)
                     self.assertEqual(create.call_count, int(variant == "during-copy"))
