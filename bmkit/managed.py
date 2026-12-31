@@ -26,6 +26,19 @@ CODEX_PATH = Path("/opt/bm/codex/bin/codex")
 MIRROR = Path("/opt/bm/kit/node/v24.22.3/node-v24.22.3-linux-x64.tar.gz")
 
 
+REASONS = {"QUEUE", "STALE", "PENDING", "JOURNAL", "DIGEST", "VERSION", "LAB_ONLY",
+           "TOOLS", "FOREIGN", "FILE", "FOLDER", "PROBE", "REMOTE_TIMEOUT", "BUSY"}
+
+
+def failure(error):
+    result = {"failed": True}
+    if isinstance(error, BlockingIOError):
+        result["reason"] = "BUSY"
+    elif type(error) is ValueError and str(error) in REASONS:
+        result["reason"] = str(error)
+    return result
+
+
 def check(ok, code):
     if not ok:
         raise ValueError(code)
@@ -396,6 +409,6 @@ if __name__ == "__main__":
     try:
         request = read_packet(sys.stdin.fileno())
         print(json.dumps(execute(request)), flush=True)
-    except Exception:
-        print('{"failed":true}', flush=True)
+    except Exception as error:
+        print(json.dumps(failure(error), separators=(",", ":")), flush=True)
         raise SystemExit(2)

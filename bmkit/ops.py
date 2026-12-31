@@ -1,5 +1,6 @@
 """확인한 일회성 VM에서 전용 명령 경로의 변경만 시도한다."""
 
+from contextlib import suppress
 from datetime import datetime
 import hashlib
 import json
@@ -85,7 +86,33 @@ def verify(config, node, profile, *, guard=None):
 
 
 def receive(child):
-    return managed.read_packet(child.stdout.fileno())
+    try:
+        row = managed.read_packet(child.stdout.fileno())
+    except ValueError as exc:
+        if str(exc) == "REMOTE_TIMEOUT":
+            raise Invalid("REMOTE_TIMEOUT") from exc
+        raise Invalid("REMOTE") from exc
+    if isinstance(row, dict) and "failed" in row:
+        reason = row.get("reason")
+        require(set(row) == {"failed", "reason"} and row["failed"] is True
+                and isinstance(reason, str) and reason in managed.REASONS, "REMOTE")
+        raise Invalid("RECONNECT" if reason == "PROBE" else reason)
+    return row
+
+
+def close_transport(child):
+    if child.poll() is not None:
+        return
+    # 이 호출에서 연 SSH 자식만 대상으로 한다. 끊긴 입력이 최초 오류를 가리지 않게 한다.
+    with suppress(OSError):
+        child.stdin.close()
+    for stop in (child.terminate, child.kill):
+        try:
+            child.wait(timeout=30)
+            return
+        except subprocess.TimeoutExpired:
+            stop()
+    child.wait(timeout=30)
 
 
 def remote(config, node, manifest, command, runtime=None, before=None, *, guard=None):
@@ -117,13 +144,7 @@ def remote(config, node, manifest, command, runtime=None, before=None, *, guard=
             require(set(row) == {"state"}, "REMOTE")
             return managed.validate(row["state"])
         finally:
-            if child.poll() is None:
-                child.stdin.close()
-                try:
-                    child.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    child.terminate()
-                    child.wait(timeout=30)
+            close_transport(child)
 
 
 def confirmed(action, node, release, state, observed):

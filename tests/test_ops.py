@@ -577,6 +577,37 @@ class Channel(unittest.TestCase):
             sender.write(payload)
             return pool.submit(listen).result(timeout=1)
 
+    def test_transport_cleanup_is_bounded_and_retains_the_original_error(self):
+        from unittest.mock import MagicMock
+        for broken in (True, False):
+            child = MagicMock()
+            child.__enter__.return_value = child
+            child.poll.return_value = None
+            if broken:
+                child.stdin.close.side_effect = BrokenPipeError()
+            timeout = subprocess.TimeoutExpired("synthetic", 30)
+            child.wait.side_effect = [timeout, timeout, -9]
+            with self.subTest(broken=broken), patch.object(self.ops.subprocess, "Popen", return_value=child), \
+                 patch.object(self.ops, "receive", side_effect=Invalid("REMOTE_TIMEOUT")):
+                with self.assertRaisesRegex(Invalid, "REMOTE_TIMEOUT"):
+                    self.ops.remote([], "node02", "a"*64, "plan")
+                child.terminate.assert_called_once_with()
+                child.kill.assert_called_once_with()
+                self.assertEqual(child.wait.call_count, 3)
+
+    def test_only_fixed_guest_codes_are_reported(self):
+        for reason in ("QUEUE", "DIGEST", "STALE", "JOURNAL", "VERSION", "LAB_ONLY"):
+            with self.subTest(reason=reason):
+                packet = {"failed": True, "reason": reason}
+                with self.assertRaisesRegex(Invalid, "^" + reason + "$"):
+                    self.exchange(json.dumps(packet).encode() + b"\n")
+                self.assertEqual(self.managed.failure(ValueError(reason)), packet)
+        self.assertEqual(self.managed.failure(ValueError("synthetic-private")), {"failed": True})
+        for packet in ({"failed": True, "reason": "synthetic-private"},
+                       {"failed": 1, "reason": "QUEUE"}, {"failed": True, "other": True}):
+            with self.subTest(keys=sorted(packet)), self.assertRaisesRegex(Invalid, "^REMOTE$"):
+                self.exchange(json.dumps(packet).encode() + b"\n")
+
     def test_duplicate_guest_fields_cannot_choose_the_last_target(self):
         for line in (b'{"verify":"installed","verify":"mirror"}\n',
                      b'{"state":{"previous":null,"current":null,"current":"installed"}}\n'):
