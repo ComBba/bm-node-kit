@@ -123,10 +123,16 @@ def recheck(root, record, node, release, sha256):
     preflight(root, current, node, release, sha256)
 
 
-def qemu(target, channel, case, port):
+def qemu(target, channel, case, port, *, restart=None):
     labguard.validate(target, target)
     require(case in CASES and type(port) is int and 1024 <= port <= 65535, "CASE")
-    require(re.fullmatch(r"/[A-Za-z0-9./_-]+", channel), "CONTROL")
+    if restart is None:
+        require(re.fullmatch(r"/[A-Za-z0-9./_-]+", channel), "CONTROL")
+        serial_log = case
+    else:
+        require(type(restart) is int and 1 <= restart <= 3 and case == "install"
+                and channel is None, "CYCLE")
+        serial_log = f"restart-{restart}"
     forward = f",hostfwd=tcp:127.0.0.1:{port}-:22" if case == "install" else ""
     board = "WRONG" if case == "wrong-board" else target["board"]
     serial = "WRONG" if case == "wrong-disk" else target["short"]
@@ -137,7 +143,7 @@ def qemu(target, channel, case, port):
         "qemu-system-x86_64", "-machine", "q35,smm=on",
         "-accel", "tcg,thread=multi,tb-size=512", "-cpu", cpu, "-m", "5120", "-smp", "2",
         "-display", "none", "-monitor", "none", "-qmp", "stdio", "-S", "-no-shutdown",
-        "-serial", "file:" + case + ".log",
+        "-serial", "file:" + serial_log + ".log",
         "-global", "driver=cfi.pflash01,property=secure,value=on",
         "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=OVMF_CODE_4M.ms.fd",
         "-drive", "if=pflash,unit=1,format=raw,file=OVMF_VARS_4M.ms.fd",
@@ -145,11 +151,16 @@ def qemu(target, channel, case, port):
         "-drive", "if=none,id=target,file=blank.raw,format=raw",
         "-device", f"nvme,drive=target,serial={serial}{model}",
         "-netdev", "user,id=net0,restrict=on,ipv6=off" + forward, "-device", f"{nic},netdev=net0",
-        "-drive", "if=ide,media=cdrom,readonly=on,file=../lab.iso,format=raw",
-        "-boot", "order=c,once=d", "-device", "virtio-serial-pci",
-        "-chardev", "socket,id=control,path=" + channel,
-        "-device", "virtserialport,chardev=control,name=org.bmkit.lab",
     ]
+    if restart is None:
+        args += ["-drive", "if=ide,media=cdrom,readonly=on,file=../lab.iso,format=raw",
+                 "-boot", "order=c,once=d"]
+        endpoint = "socket,id=control,path=" + channel
+    else:
+        args += ["-boot", "order=c", "-no-reboot"]
+        endpoint = "null,id=control"
+    args += ["-device", "virtio-serial-pci", "-chardev", endpoint,
+             "-device", "virtserialport,chardev=control,name=org.bmkit.lab"]
     if case == "extra":
         args += ["-drive", "if=none,id=other,file=extra.raw,format=raw",
                  "-device", "nvme,drive=other,serial=EXTRA"]
@@ -348,7 +359,9 @@ def copy_installed(root, destination, digest, *, installed=None):
     source = folder / "blank.raw"
     disk = destination / "blank.raw"
     require(folder.resolve() == folder and destination.resolve() == destination and
-            destination == root / "run-reuse" and not disk.exists() and not disk.is_symlink(),
+            (destination == root / "run-reuse" or
+             (installed is None and destination == root / "run-recovery"))
+            and not disk.exists() and not disk.is_symlink(),
             "REUSE")
     for name in ("spent", "install.log", "install.comparison.json"):
         entry = (folder / name).lstat()

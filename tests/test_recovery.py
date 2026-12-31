@@ -1,0 +1,324 @@
+"""재기동은 설치가 끝난 전용 사본과 별도 직렬 확인만 쓴다."""
+
+import base64
+import hashlib
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from bmkit.validation import Invalid
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        from bmkit import recovery
+        self.recovery = recovery
+        self.target = recovery.expected("node02")
+        self.key = "SHA256:" + base64.b64encode(hashlib.sha256(b"test").digest()).decode().rstrip("=")
+        self.log = b"BM_FIRSTBOOT_PRELOGIN\nBM_HOST_ID " + self.key.encode() + b"\nBM_FIRSTBOOT_SSH_OK\n"
+
+    def prior(self, root):
+        installed = root / "run-install"
+        installed.mkdir()
+        (installed / "install.log").write_bytes(self.log)
+        (installed / "port").write_bytes(b"23456\n")
+        record = installed / "known_hosts"
+        record.write_bytes(b"[127.0.0.1]:23456 ssh-ed25519 " + base64.b64encode(b"test") + b"\n")
+        return record
+
+    def test_replica_space_before_clone_and_again_before_every_reboot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.prior(root)
+            with patch.object(self.recovery, "external_root", return_value=root), \
+                 patch.object(self.recovery, "load", return_value={"manifest": "b"*64}), \
+                 patch.object(self.recovery, "preflight", return_value=self.target), \
+                 patch.object(self.recovery, "client_identity"), \
+                 patch.object(self.recovery, "confirm_metadata"), \
+                 patch.object(self.recovery.sys, "platform", "darwin"), \
+                 patch.object(self.recovery.shutil, "disk_usage") as usage, \
+                 patch.object(self.recovery, "clone", return_value=root/"run-recovery") as clone, \
+                 patch.object(self.recovery, "copy_identity", return_value=(1, 2)), \
+                 patch.object(self.recovery, "boot") as boot:
+                usage.return_value.free = 8 * 1024**3 - 1
+                with self.assertRaisesRegex(Invalid, "SPACE"):
+                    self.recovery.run(root, "node02", "noble-r9700-v1", "f"*64)
+                clone.assert_not_called()
+                usage.return_value.free += 1
+                def first(*args):
+                    usage.return_value.free -= 1
+                    return {"within_5_minutes_after_marker":True}
+                boot.side_effect = first
+                with self.assertRaisesRegex(Invalid, "SPACE"):
+                    self.recovery.run(root, "node02", "noble-r9700-v1", "f"*64)
+                clone.assert_called_once()
+                boot.assert_called_once()
+
+    def test_replaced_disk_or_firmware_blocks_later_boot(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            copied = root / "run-recovery"
+            copied.mkdir()
+            sizes = {"blank.raw": self.target["size"]}
+            sizes.update({key: size for key, (size, _) in self.recovery.FIRMWARE.items()})
+            for name, size in sizes.items():
+                with (copied / name).open("xb") as stream:
+                    stream.truncate(size)
+            reference = self.recovery.copy_identity(copied)
+            for name, size in sizes.items():
+                with self.subTest(name=name):
+                    file = copied / name
+                    other = root / "other"
+                    file.rename(other)
+                    with file.open("xb") as stream:
+                        stream.truncate(size)
+                    self.assertNotEqual(reference, self.recovery.copy_identity(copied))
+                    file.unlink()
+                    file.symlink_to(other)
+                    with self.assertRaises(Invalid):
+                        self.recovery.copy_identity(copied)
+                    file.unlink()
+                    os.link(other, file)
+                    with self.assertRaises(Invalid):
+                        self.recovery.copy_identity(copied)
+                    file.unlink()
+                    other.rename(file)
+                    self.assertEqual(reference, self.recovery.copy_identity(copied))
+
+    def test_do_not_report_a_cycle_as_success_when_the_copy_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.prior(root)
+            with patch.object(self.recovery, "external_root", return_value=root), \
+                 patch.object(self.recovery, "load", return_value={"manifest": "b"*64}), \
+                 patch.object(self.recovery, "preflight", return_value=self.target), \
+                 patch.object(self.recovery, "client_identity"), \
+                 patch.object(self.recovery, "confirm_metadata"), \
+                 patch.object(self.recovery, "check_space"), \
+                 patch.object(self.recovery, "clone", return_value=root/"run-recovery"), \
+                 patch.object(self.recovery, "copy_identity",
+                              side_effect=[1, 1, 2, 2, 2, 2, 2]) as identity, \
+                 patch.object(self.recovery, "boot", return_value={"within_5_minutes_after_marker": True}) as boot:
+                with self.assertRaisesRegex(Invalid, "REPLACED"):
+                    self.recovery.run(root, "node02", "noble-r9700-v1", "f"*64)
+                boot.assert_called_once()
+                self.assertEqual(identity.call_count, 3)
+
+    def test_disk_only_boot_has_no_install_media_or_grant_channel(self):
+        for cycle in (1, 2, 3):
+            cmd = self.recovery.command(self.target, 23456, cycle)
+            text = " ".join(cmd)
+            for token in ("restrict=on", "127.0.0.1:23456-:22", "secure,value=on",
+                          "file=blank.raw", "order=c", "-no-reboot", "null,id=control",
+                          f"file:restart-{cycle}.log"):
+                self.assertIn(token, text)
+            for token in ("socket,id=control", "lab.iso", "cdrom", "/dev/", "once=d", "bridge="):
+                self.assertNotIn(token, text)
+        for invalid in (0, 4, True, "1", "../file"):
+            with self.assertRaises(ValueError):
+                self.recovery.command(self.target, 23456, invalid)
+        with self.assertRaises(ValueError):
+            self.recovery.command(self.target | {"vendor": "other"}, 23456, 1)
+
+    def test_serial_proof_requires_same_host_and_never_a_second_install(self):
+        self.recovery.confirm(self.log, self.key)
+        for wrong in (b"", self.log+self.log, self.log.replace(b"BM_FIRSTBOOT_PRELOGIN", b"none"),
+                      self.log.replace(b"BM_FIRSTBOOT_SSH_OK", b"BM_FIRSTBOOT_FAIL"),
+                      b"BM_GRANT_CONSUMED\n" + self.log, b"BM_LATE_OK\n" + self.log,
+                      self.log + b"BM_INSTALL_ERROR"):
+            with self.assertRaises(Invalid):
+                self.recovery.confirm(wrong, self.key)
+        with self.assertRaises(Invalid):
+            self.recovery.confirm(self.log, "SHA256:" + "a"*43)
+
+    def test_measured_intervals_are_ordered_and_never_real_world_acceptance(self):
+        result = self.recovery.measure(1, 10, 610, 620)
+        self.assertEqual(result["boot_seconds"], 600)
+        self.assertEqual(result["ssh_seconds"], 10)
+        self.assertFalse(result["physical"])
+        self.assertTrue(result["within_5_minutes_after_marker"])
+        self.assertFalse(self.recovery.measure(2, 0, 5, 306)["within_5_minutes_after_marker"])
+        for bad in ((1, 11, 4, 5), (1, 0, 10, 9), (3, 1, 2, float("inf"))):
+            with self.assertRaises(Invalid):
+                self.recovery.measure(*bad)
+
+    def test_reconnect_rechecks_guest_before_other_commands(self):
+        with patch.object(self.recovery, "session", return_value="mismatch"), \
+             patch.object(self.recovery, "roundtrip") as copy:
+            with self.assertRaises(Invalid):
+                self.recovery.check_access([], "node02")
+            copy.assert_not_called()
+
+    def test_recovery_must_refuse_unfinished_install_before_copying(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root/"run-install").mkdir()
+            with patch.object(self.recovery, "copy_installed") as create, \
+                 self.assertRaises((ValueError, OSError)):
+                self.recovery.clone(root, "b"*64)
+            create.assert_not_called()
+            self.assertFalse((root/"run-recovery").exists())
+
+    def test_expected_runtime_must_survive_new_boot_with_same_manifest(self):
+        old = {"current": "installed", "previous": "mirror"}
+        with patch.object(self.recovery, "session", return_value="OK"), \
+             patch.object(self.recovery, "roundtrip") as transfer, \
+             patch.object(self.recovery, "remote", return_value=old) as verify:
+            self.recovery.check_access([], "node02", "f"*64, "installed")
+            verify.assert_called_once_with([], "node02", "f"*64, "check", "installed")
+            transfer.assert_called_once()
+            verify.return_value = old | {"current": "mirror"}
+            transfer.reset_mock()
+            with self.assertRaises(Invalid):
+                self.recovery.check_access([], "node02", "f"*64, "installed")
+            transfer.assert_not_called()
+
+    def test_restart_never_chooses_a_different_installation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            dst = root / "run-recovery"
+            dst.mkdir()
+            with self.assertRaisesRegex(Invalid, "REUSE"):
+                self.recovery.copy_installed(root, dst, "b"*64, installed=root / "other")
+            self.assertEqual(list(dst.iterdir()), [])
+
+    def test_ordered_request_clock_is_distinct_from_qmp_and_physical_power(self):
+        for cycle in (True, 0, 4, 1.5):
+            with self.subTest(cycle=cycle), self.assertRaises(Invalid):
+                self.recovery.measure(cycle, 9, 10, 12)
+        for requested in (11, float("nan"), float("inf"), False):
+            with self.subTest(requested=requested), self.assertRaises(Invalid):
+                self.recovery.measure(1, 9, 10, 12, requested=requested)
+        row = self.recovery.measure(2, 9, 10, 310, requested=1.25)
+        self.assertEqual(row["request_to_ssh_seconds"], 308.75)
+        self.assertEqual(row["cont_to_ssh_seconds"], 301)
+        self.assertEqual(row["ssh_seconds"], 300)
+        self.assertTrue(row["within_5_minutes_after_marker"])
+        self.assertIsNone(row["power_on_to_ssh_seconds"])
+        late = self.recovery.measure(3, 9, 10, 310.0001)
+        self.assertFalse(late["within_5_minutes_after_marker"])
+        self.assertIsNone(late["request_to_ssh_seconds"])
+
+    def test_virtual_boot_protocol_records_real_boundaries_only_for_unchanged_copy(self):
+        import io
+        import json
+        import time
+        from unittest.mock import MagicMock
+        from bmkit.monitor import WRITES
+
+        for replace in ("prelaunch", "space", "shutdown", None):
+            with self.subTest(replace=replace), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                self.prior(root)
+                folder = root / "run-recovery"
+                folder.mkdir()
+                copies = [1]
+                calls = []
+                before = {"target": dict.fromkeys(WRITES, 0)}
+                after = {"target": before["target"] | {"wr_operations": 2, "wr_bytes": 1024}}
+                epoch = time.monotonic() - 100
+                times = [(epoch + offset, f"2026-12-31T01:0{cycle}:{offset:02}.000+09:00")
+                         for cycle in range(1, 4) for offset in (1, 2, 9, 14)]
+
+                def start(args, **kwargs):
+                    self.assertNotIn("lab.iso", " ".join(args))
+                    log = args[args.index("-serial")+1].removeprefix("file:")
+                    (folder / log).write_bytes(self.log)
+                    child = MagicMock()
+                    child.__enter__.return_value = child
+                    child.poll.return_value = 0
+                    child.wait.return_value = 0
+                    if replace == "prelaunch":
+                        copies[0] += 1
+                    return child
+
+                def monitor(child):
+                    instance = MagicMock()
+                    instance.state.side_effect = ["prelaunch", "running", "shutdown"]
+                    instance.snapshot.side_effect = [before, after]
+                    def execute(command):
+                        calls.append(command)
+                        if replace == "shutdown" and command == "quit":
+                            copies[0] += 1
+                    instance.call.side_effect = execute
+                    return instance
+
+                def capacity(path, *, replica):
+                    self.assertTrue(replica)
+                    if path == folder and replace == "space":
+                        raise Invalid("SPACE")
+
+                r = self.recovery
+                with (patch.object(r, "preflight", return_value=self.target),
+                      patch.object(r, "load", return_value={"manifest": "b"*64}),
+                      patch.object(r, "client_identity"), patch.object(r, "confirm_metadata"),
+                      patch.object(r, "clone", return_value=folder), patch.object(r, "check_blob"),
+                      patch.object(r, "copy_identity", side_effect=lambda path: copies[0]),
+                      patch.object(r, "check_space", side_effect=capacity), patch.object(r, "Monitor", side_effect=monitor),
+                      patch.object(r.socket, "socket") as sock,
+                      patch.object(r.subprocess, "Popen", side_effect=start),
+                      patch.object(r, "authenticate", return_value=[]),
+                      patch.object(r, "session", return_value="OK"), patch.object(r, "roundtrip") as sftp,
+                      patch.object(r, "stamp", create=True, side_effect=times),
+                      patch.object(r.sys, "stdout", new_callable=io.StringIO) as output):
+                    sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 23456)
+                    if replace:
+                        with self.assertRaisesRegex(Invalid, "SPACE" if replace == "space" else "REPLACED"):
+                            r.run(root, "node02", "noble-r9700-v1", "f"*64)
+                        if replace in ("space", "prelaunch"):
+                            self.assertNotIn("cont", calls)
+                            sftp.assert_not_called()
+                        self.assertEqual(output.getvalue(), "")
+                        self.assertFalse(list(folder.glob("*.json")))
+                        continue
+                    r.run(root, "node02", "noble-r9700-v1", "f"*64)
+                    self.assertEqual(sftp.call_count, 3)
+                    self.assertEqual(calls, ["cont", "system_powerdown", "quit"] * 3)
+                    outputs = [json.loads(row) for row in output.getvalue().splitlines()]
+                    self.assertEqual([row["cycle"] for row in outputs], [1, 2, 3])
+                    for n, row in enumerate(outputs):
+                        self.assertEqual(row["request_to_ssh_seconds"], 13)
+                        self.assertEqual(row["cont_to_ssh_seconds"], 12)
+                        self.assertEqual(row["ssh_seconds"], 5)
+                        self.assertEqual([row[key] for key in ("requested_kst", "cont_kst",
+                                         "marker_observed_kst", "ssh_completed_kst")],
+                                         [at for _, at in times[n*4:n*4+4]])
+                        saved = json.loads((folder / f"restart-{n+1}.json").read_bytes())
+                        self.assertEqual(saved, {"result": row, "counters": [before, after]})
+
+    def test_previous_serial_and_saved_key_must_agree_before_copy_or_boot(self):
+        import os
+        r = self.recovery
+        for variant in ("missing", "changed", "link", "port", "during-copy"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                record = self.prior(root)
+                if variant == "missing":
+                    record.unlink()
+                elif variant == "changed":
+                    record.write_bytes(record.read_bytes().replace(b"dGVzdA==", b"b3RoZXI="))
+                elif variant == "link":
+                    os.link(record, root / "shared")
+                elif variant == "port":
+                    (record.parent / "port").write_bytes(b"12345\n")
+
+                def clone(*args):
+                    if variant == "during-copy":
+                        record.write_bytes(b"changed")
+                    return root / "run-recovery"
+
+                with (patch.object(r, "preflight", return_value=self.target),
+                      patch.object(r, "load", return_value={"manifest": "b"*64}),
+                      patch.object(r, "client_identity"), patch.object(r, "confirm_metadata"),
+                      patch.object(r, "clone", side_effect=clone) as create,
+                      patch.object(r, "copy_identity", return_value=(1, 2)),
+                      patch.object(r, "check_space"),
+                      patch.object(r, "boot", return_value={"within_5_minutes_after_marker": True}) as boot):
+                    with self.assertRaises((Invalid, OSError)):
+                        r.run(root, "node02", "noble-r9700-v1", "f"*64)
+                    self.assertEqual(create.call_count, int(variant == "during-copy"))
+                    boot.assert_not_called()
+                    if variant == "missing":
+                        self.assertFalse(record.exists())
