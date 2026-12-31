@@ -30,7 +30,8 @@ PRE_LIST = {"ba69048268607eb6345d1c1c706fbde0b56a04da",
 FIRST_FIXTURE = "ef6cb1d122e10fbf58d9265bbb9415c5c83051d0"
 SUFFIXES = {".json", ".md", ".py", ".yml"}
 SPECIAL = {".gitignore", "PUBLIC.txt", "PREPARE.cmd", "builder/offline.sh",
-           "builder/late.sh", "builder/firstboot.sh", "builder/bm-firstboot.service"}
+           "builder/late.sh", "builder/firstboot.sh", "builder/bm-firstboot.service",
+           "queue/lab.cjs", "queue/rehearse.cjs", "tests/queue_spec.cjs"}
 
 
 def git(*args):

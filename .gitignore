@@ -30,3 +30,9 @@ private/
 cache/
 build/
 dist/
+!queue/package.json
+!queue/package-lock.json
+!queue/lab.cjs
+!queue/rehearse.cjs
+!tests/queue_spec.cjs
+node_modules/

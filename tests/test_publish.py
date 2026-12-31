@@ -180,3 +180,11 @@ for label, field, separator, value in [
     ("user", "'user_password'", ": ", "'SENTINEL_12345'"),
 ]:
     setattr(Publish, "test_sensitive_" + label, sensitive_example(field, separator, value))
+
+
+class QueueFiles(unittest.TestCase):
+    def test_allow_only_reviewed_queue_scripts(self):
+        from tools import public
+        reviewed = {"tests/queue_spec.cjs", "queue/lab.cjs", "queue/rehearse.cjs"}
+        self.assertEqual({s for s in public.SPECIAL if s.endswith(".cjs")}, reviewed)
+        self.assertNotIn(".cjs", public.SUFFIXES)
