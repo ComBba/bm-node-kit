@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import tempfile
 
+from . import workspace
 from .lab import preflight
 from .labcheck import DEST, connect, roundtrip, session
 from .labguard import expected
@@ -45,18 +46,7 @@ BLOCKERS = {
     "queue": "WORKER_REQUIRED",
 }
 # 고정 경로에서 메타데이터만 본다. 로그에 경로나 파일 목록을 남기지 않는다.
-WORKDIR = shlex.join(["python3", "-IB", "-c", """import os, stat
-from pathlib import Path
-work = Path.home() / "bm-setup"
-try:
-    info = work.lstat()
-except FileNotFoundError:
-    print("MISSING")
-else:
-    safe = (stat.S_ISDIR(info.st_mode) and work.resolve() == work
-            and info.st_uid == os.geteuid() and not info.st_mode & 0o022
-            and os.access(work, os.R_OK | os.W_OK | os.X_OK))
-    print("OK" if safe else "UNSAFE")"""])
+WORKDIR = shlex.join(["python3", "-IB", "-c", Path(workspace.__file__).read_text(encoding="utf-8")])
 ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError)
 
 
