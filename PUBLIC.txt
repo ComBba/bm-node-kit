@@ -8,6 +8,7 @@ STATUS.md
 bmkit/__init__.py
 bmkit/__main__.py
 bmkit/acquire.py
+bmkit/bootstrap.py
 bmkit/decision.py
 bmkit/disposable.py
 bmkit/doctor.py
@@ -26,6 +27,7 @@ bmkit/recovery.py
 bmkit/supply.py
 bmkit/validation.py
 bmkit/vpnlab.py
+bmkit/workspace.py
 builder/bm-firstboot.service
 builder/firstboot.sh
 builder/late.sh
@@ -73,4 +75,5 @@ tests/test_publish.py
 tests/test_recovery.py
 tests/test_supply.py
 tests/test_vpn_lab.py
+tests/test_workspace.py
 tools/public.py

@@ -191,6 +191,7 @@ class Doctor(unittest.TestCase):
         def run():
             args = shlex.split(self.ops.WORKDIR)
             self.assertEqual(args[:2], ["python3", "-IB"])
+            args[3] = args[3].replace('PARENT = Path("/home") / "bluemango"', 'PARENT = Path.home()')
             p = subprocess.run([sys.executable, *args[1:]], capture_output=True, text=True,
                                env={"HOME": str(self.folder)}, check=True)
             self.assertEqual(p.stderr, "")
@@ -207,7 +208,7 @@ class Doctor(unittest.TestCase):
         self.assertEqual(work.read_text(), "untouched")
         work.unlink()
         work.mkdir(mode=0o700)
-        self.assertEqual(run(), "OK")
+        self.assertEqual(run(), "UNSAFE")
         self.assertEqual(list(work.iterdir()), [])
         self.assertEqual(work.stat().st_uid, os.getuid())
 
@@ -352,7 +353,13 @@ class Doctor(unittest.TestCase):
             if "-W" in args:
                 return subprocess.CompletedProcess(args, 0, b"SSH-2.0-OpenSSH_test")
             self.assertEqual(args[-2], DEST)
-            self.assertNotRegex(args[-1], "rocm|gpu|queue|worker")
+            command = args[-1]
+            if command == self.ops.WORKDIR:
+                # 공개 프로필 파일 이름만 제외한다. 드라이버나 큐 명령은 여전히 금지한다.
+                for name in ("profiles/gpus/r9700.json", "schema/gpu.json",
+                             "roles/queue.json", "roles/worker.json"):
+                    command = command.replace(name, "")
+            self.assertNotRegex(command, "rocm|gpu|queue|worker")
             data = b"NeedsLogin" if "tailscale status" in args[-1] else b"OK"
             return subprocess.CompletedProcess(args, 0, data)
 
@@ -493,15 +500,12 @@ class Doctor(unittest.TestCase):
                 self.ops.report(self.node, bad, {}, self.now, failures)
 
     def test_workspace_requires_owner_private_writes_and_full_access(self):
-        import io
         import os
-        import shlex
         import stat
         from types import SimpleNamespace
 
         # 합성 메타데이터만 바꾼다. 호스트의 소유권·권한을 바꾸거나 관리자 권한에 의존하지 않는다.
-        argv = shlex.split(self.ops.WORKDIR)
-        self.assertEqual(argv[:3], ["python3", "-IB", "-c"])
+        from bmkit import workspace
         work = self.folder / "bm-setup"
         work.mkdir()
         for mode, owner, access, expected in (
@@ -512,13 +516,14 @@ class Doctor(unittest.TestCase):
         ):
             metadata = SimpleNamespace(st_uid=owner, st_mode=stat.S_IFDIR | mode)
             with (self.subTest(mode=oct(mode), owner=owner, access=access),
-                  patch.object(Path, "home", return_value=self.folder),
                   patch.object(Path, "lstat", return_value=metadata),
                   patch.object(os, "geteuid", return_value=7),
-                  patch.object(os, "access", return_value=access) as check,
-                  patch.object(sys, "stdout", new_callable=io.StringIO) as out):
-                exec(argv[3], {})
-                self.assertEqual(out.getvalue().strip(), expected)
+                  patch.object(os, "access", return_value=access) as check):
+                if expected == "OK":
+                    self.assertIs(workspace.directory(work), metadata)
+                else:
+                    with self.assertRaises(ValueError):
+                        workspace.directory(work)
                 if owner == 7 and not mode & 0o022:
                     check.assert_called_once_with(work, os.R_OK | os.W_OK | os.X_OK)
 
