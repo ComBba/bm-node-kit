@@ -22,6 +22,7 @@ bmkit/offline.py
 bmkit/ops.py
 bmkit/plan.py
 bmkit/prepare.py
+bmkit/recovery.py
 bmkit/supply.py
 bmkit/validation.py
 bmkit/vpnlab.py
@@ -69,6 +70,7 @@ tests/test_ops.py
 tests/test_ops_flow.py
 tests/test_plan.py
 tests/test_publish.py
+tests/test_recovery.py
 tests/test_supply.py
 tests/test_vpn_lab.py
 tools/public.py

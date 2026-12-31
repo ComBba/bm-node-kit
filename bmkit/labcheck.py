@@ -38,7 +38,7 @@ def trust_file(path):
     return True
 
 
-def trust(folder, port, data, expected):
+def verified_host_record(port, data, expected):
     # 일부 OpenSSH는 서버 주석도 표준 출력으로 보낸다. 키 한 줄만 신뢰 파일에 남긴다.
     lines = [line for line in data.splitlines() if not line.startswith(b"# ")]
     require(len(lines) == 1, "HOST_KEY")
@@ -52,6 +52,11 @@ def trust(folder, port, data, expected):
         raise Invalid("HOST_KEY") from exc
     digest = base64.b64encode(hashlib.sha256(public).digest()).decode().rstrip("=")
     require(expected == "SHA256:" + digest, "HOST_ID")
+    return data
+
+
+def trust(folder, port, data, expected):
+    data = verified_host_record(port, data, expected)
     path = folder / "known_hosts"
     if trust_file(path):
         require(evidence(path, 4096) == data, "HOST_CHANGED")
@@ -115,6 +120,12 @@ def client_identity(root, manifest):
     require(result.stdout.split()[:2] == data.split()[:2], "KEY_PAIR")
 
 
+def recorded_port(folder):
+    value = evidence(folder / "port", 6)
+    require(re.fullmatch(rb"[1-9][0-9]{3,4}\n", value) and 1024 <= int(value) <= 65535, "PORT")
+    return int(value)
+
+
 def connect(prepared, node, release, sha256):
     root = external_root(prepared)
     record = load(root / "receipt.json", outside=True)
@@ -129,9 +140,7 @@ def connect(prepared, node, release, sha256):
     boot_order(log)
     client_identity(root, manifest)
     fingerprint = serial_id(log)
-    value = evidence(folder / "port", 6)
-    require(re.fullmatch(rb"[1-9][0-9]{3,4}\n", value), "PORT")
-    return authenticate(folder, int(value), fingerprint)
+    return authenticate(folder, recorded_port(folder), fingerprint)
 
 
 def authenticate(folder, port, fingerprint):

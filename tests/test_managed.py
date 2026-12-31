@@ -49,6 +49,97 @@ class Managed(unittest.TestCase):
     def state(self):
         return self.m.inspect(self.root, self.manifest)
 
+    def test_each_guest_identity_requirement_is_independent(self):
+        import pwd
+        import socket
+        import sys
+        from types import SimpleNamespace
+
+        request = {"command": "plan", "manifest": self.manifest, "runtime": None,
+                   "before": None, "node": "node02"}
+        expected = dict(platform="linux", uid=1000, host="node02", user="bmlab", vendor="QEMU",
+                        board="LAB-BOARD-02", port=True, grant=self.manifest, home="/home/bmlab")
+        wrong = dict(platform="darwin", uid=0, host="node01", user="other", vendor="other",
+                     board="LAB-BOARD-01", port=False, grant="b"*64, home="/other")
+
+        def lookup(values):
+            data = {"/sys/class/dmi/id/sys_vendor": values["vendor"],
+                    "/sys/class/dmi/id/board_name": values["board"], "/opt/bm/grant": values["grant"]}
+            with patch.object(sys, "platform", values["platform"]), \
+                 patch.object(os, "geteuid", return_value=values["uid"]), \
+                 patch.object(socket, "gethostname", return_value=values["host"]), \
+                 patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_name=values["user"])), \
+                 patch.object(Path, "read_text", autospec=True, side_effect=lambda p: data[str(p)]), \
+                 patch.object(Path, "is_char_device", return_value=values["port"]), \
+                 patch.object(Path, "home", return_value=Path(values["home"])), \
+                 patch.object(self.m, "directory"):
+                return self.m.guest_home(request)
+
+        self.assertEqual(lookup(expected), Path(expected["home"]) / ".bmkit-lab")
+        for key, value in wrong.items():
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "LAB_ONLY"):
+                lookup(expected | {key: value})
+
+    def test_explicit_recovery_refuses_jobs_without_touching_the_journal(self):
+        self.change()
+        old = self.state()
+        new = {"current": "mirror", "previous": "installed"}
+        self.install(self.root, "mirror")
+        pending = self.root / "pending.json"
+        self.m.persist(pending, self.manifest, {"old": old, "new": new})
+        self.m.switch(self.root, "mirror")
+        job = self.root / "jobs" / "running"
+        job.write_bytes(b"keep")
+        before = self.stamp(pending)
+        with patch.object(self.m, "guest_home", return_value=self.root), \
+             patch.object(self.m, "verify_tools", side_effect=self.check_fixture), \
+             self.assertRaisesRegex(ValueError, "QUEUE"):
+            self.m.execute({"command": "recover", "manifest": self.manifest})
+        self.assertEqual(self.stamp(pending), before)
+        self.assertEqual(job.read_bytes(), b"keep")
+        self.assertEqual(self.m.pointer(self.root), "mirror")
+
+    def test_recovery_needs_the_correct_previous_profile_even_with_valid_states(self):
+        self.change()
+        old = self.state()
+        invalid = {"current": "mirror", "previous": None}
+        pending = self.root / "pending.json"
+        self.m.persist(pending, self.manifest, {"old": old, "new": invalid})
+        before = self.stamp(pending)
+        with patch.object(self.m, "verify_tools", side_effect=self.check_fixture), \
+             self.assertRaisesRegex(ValueError, "JOURNAL"):
+            self.m.recover(self.root, self.manifest)
+        self.assertEqual(self.stamp(pending), before)
+
+    def test_link_replaced_during_approval_cannot_be_confirmed(self):
+        self.change()
+        before = self.stamp(self.root / "state.json")
+
+        def replaced(_):
+            self.m.switch(self.root, "installed")
+            return True
+
+        with self.assertRaisesRegex(ValueError, "FOREIGN"):
+            self.change("mirror", replaced)
+        self.assertEqual(self.stamp(self.root / "state.json"), before)
+        self.assertEqual(self.state()["current"], "installed")
+
+    def test_precheck_must_repeat_the_state_and_queue_checks_after_verification(self):
+        for edit in ("state", "queue"):
+            self.root = self.home / edit
+            self.change()
+
+            def changed(*_):
+                if edit == "state":
+                    state = {"current": "installed", "previous": "mirror"}
+                    self.m.persist(self.root / "state.json", self.manifest, state)
+                else:
+                    (self.root / "jobs" / "running").write_text("keep")
+
+            with self.subTest(edit=edit), patch.object(self.m, "verify_tools", side_effect=changed), \
+                 self.assertRaisesRegex(ValueError, "STALE" if edit == "state" else "QUEUE"):
+                self.m.precheck(self.root, self.manifest, "installed")
+
     def test_read_only_initial_plan_and_idempotent_apply(self):
         self.assertEqual(self.state(), {"current": None, "previous": None})
         self.assertFalse(self.root.exists())
