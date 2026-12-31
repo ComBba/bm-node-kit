@@ -671,3 +671,51 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.stamp(self.root / "state.json"), state)
         self.assertEqual((self.stamp(self.history), self.stamp(marker)), saved)
         self.assertEqual(self.cli("plan", "mirror")["current"], "installed")
+
+    def test_plan_explains_repeated_recovery_and_explicit_new_target(self):
+        self.committed_with_journal()
+        self.assertEqual(self.cli("rollback")["action"], "recover")
+        guidance = self.cli("plan", "installed")["recovery"]
+        for word in ("직전 복원", "미완료 복구", "rollback", "확인만", "목표", "plan → prepare → apply"):
+            self.assertIn(word, guidance)
+        self.assertEqual(self.cli("rollback")["state"]["current"], "mirror")
+        self.cli("prepare", "installed")
+        self.assertEqual(self.cli("apply", "installed")["state"]["current"], "installed")
+
+    def old_proposal(self):
+        old = self.cli("plan", "installed")
+        old["recovery"] = "기존 연결로 복원한다. 이전 검증본은 rollback으로 복원한다. 직전 복원 반복은 확인만 한다."
+        self.proposal.write_bytes(json.dumps(old, sort_keys=True).encode())
+        return old
+
+    def test_old_guidance_requires_new_prepare_before_apply(self):
+        old = self.old_proposal()
+        initial = self.stamp(self.proposal)
+        self.assertIn("[STAGE]", self.cli("apply", "installed", expected=2))
+        self.assertFalse(self.history.exists())
+        self.assertFalse(self.root.exists())
+        self.assertEqual(self.stamp(self.proposal), initial)
+        plan = self.cli("plan", "installed")
+        self.assertNotEqual(plan["recovery"], old["recovery"])
+        self.assertEqual(self.cli("prepare", "installed")["proposal"], plan)
+        self.assertEqual(json.loads(self.proposal.read_bytes()), plan)
+        self.assertEqual(self.cli("apply", "installed")["state"]["current"], "installed")
+
+    def test_old_guidance_does_not_authorize_tampering_or_new_inputs(self):
+        old = self.old_proposal()
+        for field, changed in (("id", "d"*64), ("target", "mirror"), ("risk", "changed"),
+                               ("current", "mirror"), ("recovery", old["recovery"] + " ")):
+            with self.subTest(field=field):
+                self.proposal.write_bytes(json.dumps(old | {field: changed}, sort_keys=True).encode())
+                stamp = self.stamp(self.proposal)
+                for action in ("prepare", "apply"):
+                    self.cli(action, "installed", expected=2)
+                    self.assertEqual(self.stamp(self.proposal), stamp)
+        self.old_proposal()
+        stamp = self.stamp(self.proposal)
+        with patch.object(ops, "source", return_value="other guest code"):
+            for action in ("prepare", "apply"):
+                self.assertIn("[STAGE]", self.cli(action, "installed", expected=2))
+        self.assertEqual(self.stamp(self.proposal), stamp)
+        self.assertFalse(self.history.exists())
+        self.assertFalse(self.root.exists())

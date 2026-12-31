@@ -34,7 +34,12 @@ def preview(node, release, record, before, runtime):
             "previous": before["previous"], "target": runtime, "changes": changes,
             "physical": False, "reboot": False,
             "risk": "전용 도구를 전환한다. 작업이 남거나 새 SSH·SFTP 확인이 실패하면 중단한다.",
-            "recovery": "기존 연결로 복원한다. 이전 검증본은 rollback으로 복원한다. 직전 복원 반복은 확인만 한다."}
+            "recovery": "직전 복원 또는 미완료 복구 뒤 같은 rollback은 확정 상태를 확인만 한다. "
+                        "다른 판본은 목표를 지정해 plan → prepare → apply로 전환한다."}
+
+
+# 구판 전체 제안이 재현될 때만 prepare가 새 제안으로 교체할 수 있다.
+PREVIOUS_GUIDANCE = "기존 연결로 복원한다. 이전 검증본은 rollback으로 복원한다. 직전 복원 반복은 확인만 한다."
 
 
 def stage(path, plan, record):
@@ -47,6 +52,8 @@ def stage(path, plan, record):
             known = preview(plan["node"], plan["release"], record, before, prior["target"])
         except ValueError as exc:
             raise Invalid("FOREIGN") from exc
+        if prior["recovery"] == PREVIOUS_GUIDANCE:
+            known = known | {"recovery": PREVIOUS_GUIDANCE}
         validate_stage(path, known)
         if known == plan:
             return
