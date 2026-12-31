@@ -60,7 +60,7 @@ python3 -B -m bmkit plan --local "$PRIVATE_INVENTORY"
 
 [UEFI 가상 설치와 거부 시험](docs/lab.md) · 실물 설치와 USB 기록은 지원하지 않는다.
 
-[가상 노드 원격 진단](docs/operations.md) · 새 SSH 명령, 작업 폴더, SFTP와 미등록 데몬을 확인한다. 실제 LAN·VPN·Orca 연결과 계정 인증은 보류한다.
+[가상 노드 원격 진단과 도구 복원](docs/operations.md) · 새 SSH 명령, 작업 폴더, SFTP와 미등록 데몬을 확인한다. 기존 가상 설치에만 도구 변경과 복원을 시험한다. 실제 LAN·VPN·Orca 연결과 계정 인증은 보류한다.
 
 [조립과 배선](docs/assembly.md) · [마일스톤과 복구](docs/roadmap.md) · [진행 기록](STATUS.md) · [작업 규칙](AGENTS.md)
 

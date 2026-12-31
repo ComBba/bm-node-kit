@@ -1,0 +1,354 @@
+"""실물이나 등록 계정을 사용하지 않는 운영 명령 회귀 시험."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from bmkit.validation import Invalid
+
+
+class Ops(unittest.TestCase):
+    def setUp(self):
+        from bmkit import ops
+        self.ops = ops
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.record = dict(manifest="a"*64, image="b"*64, plan="c"*64)
+        self.before = {"current": "installed", "previous": None}
+        self.node, self.release = "node02", "noble-r9700-v1"
+
+    def preview(self, profile="mirror"):
+        return self.ops.preview(self.node, self.release, self.record, self.before, profile)
+
+    def test_plan_has_risk_and_recovery_without_auth_material_or_identifiers(self):
+        plan = self.preview()
+        self.assertFalse(plan["reboot"])
+        self.assertFalse(plan["physical"])
+        self.assertTrue(plan["changes"])
+        self.assertIn("rollback", plan["recovery"])
+        self.assertTrue(plan["risk"])
+        self.assertNotIn("a"*64, json.dumps(plan))
+        self.assertEqual(self.preview("installed")["changes"], [])
+        self.assertNotEqual(plan["id"], self.preview("installed")["id"])
+
+    def test_request_is_bound_to_image_manifest_plan_and_current_revision(self):
+        plan = self.preview()
+        file = self.root / "proposal.json"
+        self.ops.stage(file, plan, self.record)
+        self.ops.validate_stage(file, plan)
+        for name in ("manifest", "image", "plan"):
+            with self.subTest(field=name):
+                original = self.record[name]
+                self.record[name] = "f"*64
+                with self.assertRaises(Invalid):
+                    self.ops.validate_stage(file, self.preview())
+                self.record[name] = original
+        self.before = {"current": "mirror", "previous": "installed"}
+        with self.assertRaises(Invalid):
+            self.ops.validate_stage(file, self.preview())
+        file.write_text(json.dumps(plan | {"dangerous": True}))
+        with self.assertRaises(Invalid):
+            self.ops.validate_stage(file, plan)
+
+    def test_runtime_rejects_unknown_scope_and_separate_head(self):
+        for key, release, profile in (("node03", self.release, "mirror"),
+                                      ("node02", "new", "installed"),
+                                      ("node02", self.release, "elsewhere")):
+            with self.assertRaises(ValueError):
+                self.ops.preview(key, release, self.record, self.before, profile)
+        with patch.object(self.ops, "source", return_value="changed source"):
+            different = self.preview()
+        self.assertNotEqual(different["id"], self.preview()["id"])
+
+    def test_guest_program_never_accepts_nonlab_input_or_runs_on_host(self):
+        for row in ({"command":"apply", "manifest":"a"*64, "node":"node02", "runtime":"installed"},
+                    {"command":"rollback", "host":"not-permitted"}, {"command":"shell"}):
+            result = subprocess.run([sys.executable, "-IB", "-c", self.ops.source()],
+                                    input=json.dumps(row)+"\n", capture_output=True, text=True,
+                                    cwd=self.root, timeout=30)
+            self.assertEqual(result.returncode, 2)
+            self.assertNotIn("not-permitted", result.stdout + result.stderr)
+            self.assertFalse(list(self.root.iterdir()))
+
+    def test_new_session_must_validate_target_tool_and_sftp_before_commit(self):
+        with patch.object(self.ops, "session", return_value="OK") as remote, \
+             patch.object(self.ops, "roundtrip") as transfer:
+            self.assertTrue(self.ops.verify([], self.node, "mirror"))
+            transfer.assert_called_once()
+            self.assertGreaterEqual(remote.call_count, 2)
+            command = remote.call_args.args[1]
+            for text in (".bmkit-lab/active", "codex", "node", "--version", "mirror"):
+                self.assertIn(text, command)
+            remote.return_value = "mismatch"
+            self.assertFalse(self.ops.verify([], self.node, "mirror"))
+            transfer.assert_called_once()
+            remote.return_value = "OK"
+            transfer.side_effect = subprocess.CalledProcessError(1, "sftp")
+            self.assertFalse(self.ops.verify([], self.node, "installed"))
+
+    def test_no_action_without_explicit_lab_bundle_or_release(self):
+        for action in ("apply", "rollback", "doctor"):
+            for extras in ([], ["--lab", "--node", self.node], ["--host", "blocked.invalid"]):
+                p = subprocess.run([sys.executable, "-B", "-m", "bmkit", action, *extras],
+                                   capture_output=True, text=True)
+                self.assertEqual(p.returncode, 2)
+                self.assertNotIn("blocked.invalid", p.stderr + p.stdout)
+
+    def test_same_five_commands_keep_install_and_operations_separate(self):
+        from bmkit.__main__ import execute
+        args = ["--lab", "--node", self.node, "--release", self.release,
+                "--prepared", str(self.root), "--sha256", "a"*64]
+        for mode in ("plan", "prepare", "apply", "rollback"):
+            profile = None if mode == "rollback" else "mirror"
+            options = [] if not profile else ["--runtime", profile]
+            with self.subTest(mode=mode), patch.object(sys, "argv", ["bmkit", mode, *args, *options]), \
+                 patch.object(self.ops, "operation", return_value=({}, 0)) as call:
+                self.assertEqual(execute(), ({}, 0))
+                call.assert_called_once_with(mode, self.root, self.node, self.release, "a"*64, profile)
+        for mode, extras in (("plan", ["--local", "unrelated"]), ("apply", []),
+                             ("prepare", ["--cache", "wrong"]), ("rollback", ["--runtime","mirror"]),
+                             ("plan", ["--output", "abuse"])):
+            with self.subTest(mode=mode), patch.object(sys, "argv", ["bmkit", mode, *args, *extras]), \
+                 patch.object(self.ops, "operation") as call, self.assertRaises(Invalid):
+                execute()
+            call.assert_not_called()
+
+    def test_preview_prepare_apply_rollback_and_pending_recovery_dispatch(self):
+        (self.root / "run-install").mkdir()
+        (self.root / "receipt.json").write_text(json.dumps(self.record))
+        args = (self.root, self.node, self.release, self.record["image"])
+        active = {"current": "mirror", "previous": "installed"}
+        with patch.object(self.ops, "connect", return_value=[]), \
+             patch.object(self.ops, "session", return_value="OK"), \
+             patch.object(self.ops, "remote") as call:
+            call.return_value = self.before
+            self.assertEqual(self.ops.operation("plan", *args, "mirror")[0], self.preview())
+            self.assertEqual(list((self.root / "run-install").iterdir()), [])
+            with self.assertRaises((Invalid, OSError)):
+                self.ops.operation("apply", *args, "mirror")
+            self.assertEqual(call.call_args.args[3], "plan")
+            self.ops.operation("prepare", *args, "mirror")
+            call.side_effect = [self.before, active, active, {"current":"installed","previous":"mirror"}]
+            actual = self.ops.operation("apply", *args, "mirror")[0]
+            self.assertTrue(actual["reconnected"])
+            self.assertEqual(actual["state"], active)
+            self.assertEqual(self.ops.operation("rollback", *args, None)[0]["state"]["current"], "installed")
+            call.side_effect = [None, None, active]
+            with self.assertRaisesRegex(Invalid, "PENDING"):
+                self.ops.operation("apply", *args, "installed")
+            with patch.object(self.ops, "verify", return_value=True):
+                self.assertEqual(self.ops.operation("rollback", *args, None)[0]["action"], "recover")
+                self.assertEqual(call.call_args.args[3], "recover")
+
+    def test_unrecognised_or_untrusted_vm_stops_before_management(self):
+        (self.root / "receipt.json").write_text(json.dumps(self.record))
+        with patch.object(self.ops, "connect", return_value=[]), \
+             patch.object(self.ops, "session", return_value="wrong"), \
+             patch.object(self.ops, "remote") as call, self.assertRaises(Invalid):
+            self.ops.operation("apply", self.root, self.node, self.release, self.record["image"], "mirror")
+        call.assert_not_called()
+
+    def test_staging_does_not_replace_unrelated_content_or_a_redirect(self):
+        path = self.root / "proposal.json"
+        path.write_bytes(b"keep")
+        with self.assertRaises(Invalid):
+            self.ops.stage(path, self.preview(), self.record)
+        self.assertEqual(path.read_bytes(), b"keep")
+        alias = self.root / "alias"
+        alias.symlink_to(path)
+        with self.assertRaises(Invalid):
+            self.ops.stage(alias, self.preview(), self.record)
+        path.unlink()
+        self.ops.stage(path, self.preview(), self.record)
+        self.ops.stage(path, self.preview("installed"), self.record)
+        self.ops.validate_stage(path, self.preview("installed"))
+
+    def test_prepare_does_not_overwrite_an_edited_or_foreign_plan_with_the_same_fields(self):
+        folder = self.root / "run-install"
+        folder.mkdir()
+        path = folder / "proposal.json"
+        (self.root/"receipt.json").write_text(json.dumps(self.record))
+        args = (self.root, self.node, self.release, self.record["image"])
+        earlier = self.preview()
+        with patch.object(self.ops, "connect", return_value=[]), \
+             patch.object(self.ops, "session", return_value="OK"), \
+             patch.object(self.ops, "remote", return_value=self.before):
+            for edit in ({"changes": ["unrelated"]}, {"current": "unregistered"},
+                         {"risk": "edited"}, {"id": "f"*64}, {"recovery": "edited"}):
+                with self.subTest(field=next(iter(edit))):
+                    raw = json.dumps(earlier | edit, sort_keys=True).encode()
+                    path.write_bytes(raw)
+                    with self.assertRaises(Invalid):
+                        self.ops.operation("prepare", *args, "installed")
+                    self.assertEqual(path.read_bytes(), raw)
+            path.write_bytes(json.dumps(earlier, sort_keys=True).encode() + b"\n")
+            with self.assertRaises(Invalid):
+                self.ops.operation("prepare", *args, "installed")
+
+    def test_reprepare_does_not_replace_a_proposal_for_different_installation_bytes(self):
+        path = self.root / "proposal.json"
+        self.ops.stage(path, self.preview(), self.record)
+        initial = path.read_bytes()
+        other = self.record | {"image": "f"*64}
+        foreign = self.ops.preview(self.node, self.release, other, self.before, "installed")
+        with self.assertRaises(Invalid):
+            self.ops.stage(path, foreign, other)
+        with patch.object(self.ops, "source", return_value="modified"), self.assertRaises(Invalid):
+            self.ops.stage(path, self.preview("installed"), self.record)
+        self.assertEqual(path.read_bytes(), initial)
+
+    def test_repreparing_the_same_plan_keeps_the_verified_file_unchanged(self):
+        folder = self.root / "run-install"
+        folder.mkdir()
+        path = folder / "proposal.json"
+        (self.root/"receipt.json").write_text(json.dumps(self.record))
+        args = (self.root, self.node, self.release, self.record["image"])
+        with patch.object(self.ops, "connect", return_value=[]), \
+             patch.object(self.ops, "session", return_value="OK"), \
+             patch.object(self.ops, "remote", return_value=self.before):
+            self.ops.operation("prepare", *args, "mirror")
+            old = path.stat()
+            self.ops.operation("prepare", *args, "mirror")
+            self.assertEqual((old.st_ino, old.st_mtime_ns), (path.stat().st_ino, path.stat().st_mtime_ns))
+            self.before.update(current="mirror", previous="installed")
+            self.ops.operation("prepare", *args, "installed")
+            self.ops.validate_stage(path, self.preview("installed"))
+
+    def test_gate_only_commits_after_exact_runtime_and_fresh_connection(self):
+        import io
+        from unittest.mock import MagicMock
+        for outcome in ("match", "wrong", "offline"):
+            child = MagicMock()
+            child.__enter__.return_value = child
+            child.stdin = io.BytesIO()
+            child.wait.return_value = 0
+            child.poll.return_value = 0
+            expected = "installed" if outcome == "wrong" else "mirror"
+            messages = [{"verify":expected}, {"state":{"current":"mirror","previous":"installed"}}]
+            with self.subTest(outcome=outcome), patch.object(self.ops, "receive", side_effect=messages), \
+                 patch.object(self.ops.subprocess, "Popen", return_value=child), \
+                 patch.object(self.ops, "verify", return_value=outcome == "match") as fresh:
+                def invoke():
+                    return self.ops.remote([], self.node, "a"*64, "apply", "mirror", self.before)
+                if outcome == "match":
+                    self.assertEqual(invoke()["current"], "mirror")
+                else:
+                    with self.assertRaises(Invalid):
+                        invoke()
+                sent = child.stdin.getvalue()
+                self.assertEqual(b"\nCOMMIT\n" in sent, outcome == "match")
+                self.assertEqual(b"\nRESTORE\n" in sent, outcome == "offline")
+                self.assertEqual(fresh.call_count, int(outcome != "wrong"))
+
+    def test_completion_requires_both_expected_target_and_retained_backup(self):
+        (self.root / "run-install").mkdir()
+        (self.root / "receipt.json").write_text(json.dumps(self.record))
+        args = (self.root, self.node, self.release, self.record["image"])
+        active = {"current": "mirror", "previous": "installed"}
+        no_backup = {"current": "mirror", "previous": None}
+        reverted = {"current": "installed", "previous": "mirror"}
+        for mode, target, start, incorrect, expected in (
+            ("apply", "mirror", self.before, no_backup, active),
+            ("apply", "mirror", active, no_backup, active),
+            ("rollback", None, active, self.before, reverted),
+        ):
+            with self.subTest(mode=mode, start=start), patch.object(self.ops, "connect", return_value=[]), \
+                 patch.object(self.ops, "session", return_value="OK"), \
+                 patch.object(self.ops, "remote") as call:
+                if mode == "apply":
+                    call.return_value = start
+                    self.ops.operation("prepare", *args, target)
+                call.side_effect = [start, incorrect, start, expected]
+                with self.assertRaisesRegex(Invalid, "RESULT"):
+                    self.ops.operation(mode, *args, target)
+                self.assertEqual(self.ops.operation(mode, *args, target)[0]["state"], expected)
+
+    def test_operation_errors_are_not_build_errors_and_do_not_print_auth_details(self):
+        from bmkit.__main__ import main
+        import io
+        args = ["bmkit", "apply", "--lab", "--prepared", str(self.root), "--node", self.node,
+                "--release", self.release, "--sha256", self.record["image"], "--runtime", "mirror"]
+        private = "synthetic-private-detail"
+        for error, reason in (
+            (subprocess.TimeoutExpired(private, 1), "SSH_TIMEOUT"),
+            (ConnectionRefusedError(private), "NETWORK"),
+            (subprocess.CalledProcessError(255, private, stderr=b"Permission denied (publickey)."),
+             "SSH_AUTH"),
+            (subprocess.CalledProcessError(1, private), "SSH_OPERATION"),
+        ):
+            with self.subTest(reason=reason), patch.object(sys, "argv", args), \
+                 patch.object(self.ops, "operation", side_effect=error), \
+                 patch.object(sys, "stderr", new_callable=io.StringIO) as output:
+                self.assertEqual(main(), 2)
+                self.assertIn("[" + reason + "]", output.getvalue())
+                self.assertNotIn(private, output.getvalue())
+                self.assertNotIn("BUILDER", output.getvalue())
+
+
+class Channel(unittest.TestCase):
+    def setUp(self):
+        from bmkit import managed, ops
+        self.managed, self.ops = managed, ops
+
+    def exchange(self, payload, guest=False):
+        import concurrent.futures
+        import contextlib
+        import io
+        import os
+        import select
+        from types import SimpleNamespace
+
+        read, write = os.pipe()
+        wait = select.select
+
+        def bounded(sources, outputs, errors, timeout):
+            return wait(sources, outputs, errors, min(0.05, timeout))
+
+        def listen():
+            if not guest:
+                return self.ops.receive(SimpleNamespace(stdout=receiver))
+            with patch.object(sys, "stdin", receiver), contextlib.redirect_stdout(io.StringIO()):
+                return self.managed.follow_up("mirror")
+
+        # 첫 조각만 보내고 송신 측을 계속 열어 둔다. 회귀 때는 닫아서 독자를 해제한다.
+        with os.fdopen(read, "r" if guest else "rb") as receiver, \
+             concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool, \
+             os.fdopen(write, "wb", buffering=0) as sender, \
+             patch("select.select", side_effect=bounded):
+            sender.write(payload)
+            return pool.submit(listen).result(timeout=1)
+
+    def test_partial_reply_has_a_deadline_even_with_open_pipe(self):
+        with self.assertRaisesRegex(ValueError, "REMOTE_TIMEOUT"):
+            self.exchange(b'{"verify":')
+
+    def test_partial_commit_does_not_hold_the_remote_change_open(self):
+        with self.assertRaisesRegex(ValueError, "REMOTE_TIMEOUT"):
+            self.exchange(b"COMM", guest=True)
+
+    def test_complete_lines_and_limits(self):
+        self.assertEqual(self.exchange(b'{"verify":"mirror"}\n'), {"verify": "mirror"})
+        self.assertTrue(self.exchange(b"COMMIT\n", guest=True))
+        self.assertFalse(self.exchange(b"RESTORE\n", guest=True))
+        for raw in (b"1"*4096+b"\n", b"{}\n{}\n", b"{}\ntrailing"):
+            with self.subTest(size=len(raw)), self.assertRaises(ValueError):
+                self.exchange(raw)
+
+    def test_fragmented_line_keeps_one_deadline(self):
+        limits = []
+
+        def ready(sources, _out, _err, seconds):
+            limits.append(seconds)
+            return (sources, [], [])
+
+        with patch("time.monotonic", side_effect=[10, 90, 200, 251]), \
+             patch("select.select", side_effect=ready), \
+             patch("os.read", side_effect=[b'{"a"', b":3", b"}\n"]):
+            with self.assertRaisesRegex(ValueError, "REMOTE_TIMEOUT"):
+                self.managed.read_message(10, 4096)
+        self.assertEqual(limits, [160, 50])
