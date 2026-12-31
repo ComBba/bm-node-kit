@@ -339,6 +339,51 @@ class Ops(unittest.TestCase):
             self.ops.operation("prepare", *args, "installed")
             self.ops.validate_stage(path, self.preview("installed"))
 
+    def test_valid_reply_does_not_override_failed_ssh_exit(self):
+        from unittest.mock import MagicMock
+
+        child = MagicMock()
+        child.__enter__.return_value = child
+        child.poll.return_value = child.wait.return_value = 255
+        with patch.object(self.ops.subprocess, "Popen", return_value=child), \
+             patch.object(self.ops, "receive", return_value={"state": self.before}), \
+             self.assertRaisesRegex(Invalid, "REMOTE"):
+            self.ops.remote([], self.node, self.record["manifest"], "plan")
+
+    def test_image_mismatch_stops_before_connect(self):
+        self.bundle()
+        with patch.object(self.ops, "connect", side_effect=AssertionError("connect")), \
+             self.assertRaisesRegex(Invalid, "SCOPE"):
+            self.ops.operation("plan", self.root, self.node, self.release, "d"*64, "mirror")
+
+    def test_proposal_changed_after_remote_ack_cannot_mark_success(self):
+        folder = self.bundle()
+        proposal = folder / "proposal.json"
+        self.ops.stage(proposal, self.preview(), self.record)
+
+        def reply(*args, **kwargs):
+            if args[3] == "plan":
+                return self.before
+            proposal.write_bytes(b"unrelated")
+            return {"current": "mirror", "previous": "installed"}
+
+        with patch.object(self.ops, "connect", return_value=[]), \
+             patch.object(self.ops, "session", return_value="OK"), \
+             patch.object(self.ops, "remote", side_effect=reply), self.assertRaisesRegex(Invalid, "STAGE"):
+            self.ops.operation("apply", self.root, self.node, self.release, self.record["image"], "mirror")
+        self.assertEqual(proposal.read_bytes(), b"unrelated")
+        self.assertFalse((folder / "last-operation.json").exists())
+
+    def test_complete_runtime_request_still_requires_explicit_lab_flag(self):
+        from bmkit.__main__ import execute
+        other = ["--node", self.node, "--release", self.release, "--prepared", str(self.root),
+                 "--sha256", self.record["image"], "--runtime", "mirror"]
+        for mode in ("plan", "prepare"):
+            with self.subTest(mode=mode), patch.object(sys, "argv", ["bmkit", mode, *other]), \
+                 patch.object(self.ops, "operation", side_effect=AssertionError("dispatched")), \
+                 self.assertRaisesRegex(Invalid, "ARGUMENTS"):
+                execute()
+
     def test_recovery_request_needs_a_literal_boolean_pending_response(self):
         from unittest.mock import MagicMock
         child = MagicMock()

@@ -111,6 +111,26 @@ class Workflow(unittest.TestCase):
             self.assertEqual(result["versions"], {"node": "v24.22.3", "codex": "codex-cli 0.180.0"})
         return result
 
+    def test_verified_file_hashes_also_require_exact_versions_and_no_extra_members(self):
+        self.cli("prepare", "installed")
+        self.cli("apply", "installed")
+        folder = self.root / "installed"
+        for target in ("codex", "node"):
+            def report(args, **kwargs):
+                if args[0].name == target:
+                    return b"changed"
+                return self.version(args, **kwargs)
+
+            with self.subTest(target=target), \
+                 patch.object(managed.subprocess, "check_output", side_effect=report), \
+                 self.assertRaisesRegex(ValueError, "VERSION"):
+                managed.verify_tools(folder, "installed")
+        extra = folder / "foreign"
+        extra.write_bytes(b"keep")
+        with self.assertRaisesRegex(ValueError, "TOOLS"):
+            managed.verify_tools(folder, "installed")
+        self.assertEqual(extra.read_bytes(), b"keep")
+
     def test_cli_through_the_guest_switch_and_verified_rollback(self):
         plan = self.cli("plan", "installed")
         self.assertFalse(self.proposal.exists())
