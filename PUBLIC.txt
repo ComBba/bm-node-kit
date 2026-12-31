@@ -46,6 +46,7 @@ docs/publish.md
 docs/queue.md
 docs/roadmap.md
 docs/supply.md
+docs/windows-handoff.md
 locks/noble-r9700-v1.json
 nodes/node01.json
 nodes/node02.json
