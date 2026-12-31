@@ -64,6 +64,7 @@ class Workspace(unittest.TestCase):
         file.write_text(self.files["bmkit/app.py"])
         alias = self.parent / "alias"
         alias.hardlink_to(file)
+        self.assertEqual(w.diagnose(self.parent), "DIFFERENT")
         self.assertEqual(w.status(self.parent), "UNSAFE")
         alias.unlink()
         extra = self.project / "notes"
@@ -76,6 +77,31 @@ class Workspace(unittest.TestCase):
         self.project.rename(old)
         self.project.symlink_to(old)
         self.assertEqual(w.status(self.parent), "UNSAFE")
+
+    def test_diagnose_checks_parent_even_when_project_is_absent(self):
+        original = Path.lstat
+
+        def shared(path):
+            info = original(path)
+            if path == self.parent:
+                return os.stat_result((info.st_mode | 0o020, *info[1:]))
+            return info
+
+        with patch.object(Path, "lstat", shared):
+            self.assertEqual(w.diagnose(self.parent), "UNSAFE")
+        self.assertFalse(list(self.parent.iterdir()))
+
+    def test_nested_link_is_different_without_following_or_replacing_it(self):
+        self.install()
+        nested = self.project / "bmkit"
+        saved = self.parent / "saved"
+        nested.rename(saved)
+        nested.symlink_to(saved, target_is_directory=True)
+        self.assertEqual(w.diagnose(self.parent), "DIFFERENT")
+        with self.assertRaises(ValueError):
+            self.install()
+        self.assertTrue(nested.is_symlink())
+        self.assertEqual((saved / "app.py").read_text(), self.files["bmkit/app.py"])
 
     def test_collision_at_publication_keeps_even_an_empty_user_folder(self):
         publish = w.publish
@@ -182,6 +208,7 @@ class Workspace(unittest.TestCase):
                 return SimpleNamespace(**(values | change))
 
             with self.subTest(change=change), patch.object(Path, "lstat", info), self.assertRaises(ValueError):
+                self.assertEqual(w.diagnose(self.parent), "DIFFERENT")
                 self.install()
 
     def test_files_and_directories_synced_in_publication_order(self):
@@ -314,18 +341,24 @@ class Controller(unittest.TestCase):
               patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_name="bluemango")),
               patch.object(Path, "is_char_device", return_value=True),
               patch.object(w, "install", return_value="CREATED") as write,
-              patch.object(os, "umask") as mask, patch.object(w, "diagnose", return_value="MISSING"),
+              patch.object(os, "umask") as mask, patch.object(w, "diagnose") as diagnose,
               patch("builtins.print") as output):
-            for node, platform, uid, grant, good in (
-                ("node01", "linux", 1000, "a", False), ("node02", "other", 1000, "a", False),
-                ("node02", "linux", 0, "a", False), ("node02", "linux", 1000, "b", False),
-                ("node02", "linux", 1000, "a", True),
+            for node, platform, uid, grant, body, state, good in (
+                ("node01", "linux", 1000, "a", data, "MISSING", False),
+                ("node02", "other", 1000, "a", data, "MISSING", False),
+                ("node02", "linux", 0, "a", data, "MISSING", False),
+                ("node02", "linux", 1000, "b", data, "MISSING", False),
+                ("node02", "linux", 1000, "a", data[:-1], "MISSING", False),
+                ("node02", "linux", 1000, "a", data, "DIFFERENT+STAGED", False),
+                ("node02", "linux", 1000, "a", data, "MISSING+STAGED", True),
             ):
-                with (self.subTest(node=node, platform=platform, uid=uid, grant=grant),
+                mask.reset_mock()
+                diagnose.return_value = state
+                with (self.subTest(node=node, platform=platform, uid=uid, grant=grant, state=state),
                       patch.object(w.socket, "gethostname", return_value=node),
                       patch.object(sys, "platform", platform), patch.object(os, "geteuid", return_value=uid),
                       patch.object(Path, "read_text", side_effect=["QEMU", "LAB-BOARD-02", grant*64]),
-                      patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(data)))):
+                      patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(body)))):
                     if not good:
                         self.assertEqual(w.guest(node, "a"*64), 2)
                         output.assert_called_once_with("REFUSED")
@@ -370,6 +403,26 @@ class Controller(unittest.TestCase):
             b.blob(w.FILES[0])
         self.assertIn("--no-replace-objects", git.call_args.args[0])
 
+    def test_after_receipt_changed_inputs_stop_before_any_new_session(self):
+        from bmkit import bootstrap as b
+        data = w.encode(dict.fromkeys(w.FILES, "example"))
+        digest = hashlib.sha256(data).hexdigest()
+        with (patch.object(w, "DIGEST", digest), patch.object(b.subprocess, "run") as send,
+              patch.object(b, "session", return_value="OK") as session,
+              patch.object(b, "roundtrip") as sftp):
+            send.return_value.stdout = f"CREATED {w.REVISION} {digest}".encode()
+            checks = iter([None, None])
+
+            def guard():
+                if next(checks, False) is False:
+                    raise ValueError("changed")
+
+            with self.assertRaisesRegex(b.DeploymentError, "^CONFIRM_FAILED$"):
+                b.transfer([], "node02", "a"*64, data, guard)
+            send.assert_called_once()
+            session.assert_called_once_with([], b.guest_identity("node02"))
+            sftp.assert_not_called()
+
     def test_cli_reports_only_observed_phase(self):
         import io
         import sys
@@ -377,6 +430,10 @@ class Controller(unittest.TestCase):
         for label, reply, post in (
             ("BEFORE_SEND", None, False), ("GUEST_REFUSED", subprocess.CalledProcessError(
                 2, "private-synthetic", output=b"REFUSED\n"), False),
+            ("UNCONFIRMED", subprocess.CalledProcessError(
+                255, "private-synthetic", output=b"REFUSED\n"), False),
+            ("UNCONFIRMED", subprocess.CalledProcessError(
+                2, "private-synthetic", output=b"REFUSED\nprivate-synthetic"), False),
             ("UNCONFIRMED", b"short private-synthetic", False),
             ("UNCONFIRMED", subprocess.TimeoutExpired("private-synthetic", 1), False),
             ("CONFIRM_FAILED", b"valid", True),

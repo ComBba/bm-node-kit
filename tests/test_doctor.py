@@ -632,6 +632,18 @@ class Doctor(unittest.TestCase):
                 if token == "PARENT_MISSING":
                     self.assertEqual(check["reason"], "PARENT_REQUIRED")
 
+    def test_unknown_workdir_status_cannot_be_reported_as_missing(self):
+        with self.assertRaisesRegex(Invalid, "^PROBES$"):
+            self.ops.report(self.node, self.success | {"workdir": "MISSING+OTHER"}, {}, self.now)
+
+    def test_history_rejects_unknown_policy_even_without_workdir_success(self):
+        path = self.folder / "last-good.json"
+        value = {"manifest": self.manifest, "success": {"sftp": self.now}, "workdir_policy": "unknown"}
+        path.write_text(json.dumps(value))
+        with self.assertRaisesRegex(Invalid, "^HISTORY$"):
+            self.ops.history(path, self.manifest)
+        self.assertEqual(json.loads(path.read_text()), value)
+
     def test_workdir_history_is_bound_to_the_new_access_policy(self):
         path = self.folder / "last-good.json"
         old = {"manifest": self.manifest, "success": {"sftp": self.now, "workdir": self.now}}

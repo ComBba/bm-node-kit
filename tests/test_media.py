@@ -236,14 +236,24 @@ class Media(unittest.TestCase):
         self.assertLess(first.index("installed_home"), first.index("BM_FIRSTBOOT_PRELOGIN"))
 
     def test_home_check_is_read_only_even_on_repetition_and_conflicts(self):
-        import os
         import pwd
         from types import SimpleNamespace
         from unittest.mock import patch
         home = self.root / "bluemango"
         account = dict(pw_name="bluemango", pw_uid=1000, pw_gid=1000, pw_dir=str(home))
-        def validate(*users, initial=True):
-            with (patch.object(self.guard, "HOME_ROOT", self.root),
+
+        def validate(*users, initial=True, mode=None):
+            original = Path.lstat
+
+            def guest_stat(path):
+                info = original(path)
+                if path != home:
+                    return info
+                return SimpleNamespace(st_uid=1000, st_gid=1000,
+                                       st_mode=info.st_mode if mode is None else mode)
+
+            with (patch.object(Path, "lstat", guest_stat),
+                  patch.object(self.guard, "HOME_ROOT", self.root),
                   patch.object(pwd, "getpwall", return_value=[SimpleNamespace(**u) for u in users])):
                 self.guard.installed_home(initial=initial)
         with self.assertRaises((ValueError, FileNotFoundError)):
@@ -252,13 +262,18 @@ class Media(unittest.TestCase):
         home.mkdir(mode=0o700)
         memo = home / "memo"
         memo.write_text("keep")
-        account.update(pw_uid=os.getuid(), pw_gid=os.getgid())
+        before = home.stat(), memo.stat()
         for u in ([], [account, account], [account | {"pw_name": "other"}],
-                  [account | {"pw_dir": str(self.root)}], [account | {"pw_uid": os.getuid()+1}]):
+                  [account | {"pw_dir": str(self.root)}], [account | {"pw_uid": 1001}],
+                  [account | {"pw_gid": 1001}], [account | {"pw_uid": 0}]):
             with self.subTest(users=len(u)), self.assertRaises(ValueError):
                 validate(*u)
+        for mode in (0o770, 0o702, 0o500, 0o600, 0o300):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "^HOME$"):
+                validate(account, mode=0o040000 | mode)
         for _ in range(2):
             validate(account)
+        self.assertEqual(before, (home.stat(), memo.stat()))
         (home / "bm-setup").mkdir()
         with self.assertRaises(ValueError):
             validate(account)
