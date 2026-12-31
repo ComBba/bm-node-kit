@@ -33,7 +33,16 @@ def execute():
     build.add_argument("--fallback", type=Path)
     build.add_argument("--output", required=True, type=Path)
     build.add_argument("--cosign", default="cosign")
+    health = sub.add_parser("doctor", allow_abbrev=False)
+    health.add_argument("--lab", action="store_true", required=True)
+    health.add_argument("--prepared", type=Path, required=True)
+    health.add_argument("--node", required=True, choices=NODES)
+    health.add_argument("--release", required=True)
+    health.add_argument("--sha256", required=True)
     args = parser.parse_args()
+    if args.command == "doctor":
+        from .doctor import doctor
+        return doctor(args.prepared, args.node, args.release, args.sha256)
     if args.command == "prepare":
         from .prepare import prepare
         options = vars(args)

@@ -55,19 +55,25 @@ def stage(source, dest, pins, *, desktop=False):
 
 
 def container(folder, image):
-    return ["docker", "run", "--rm", "--pull=never", "--platform=linux/amd64", "--network=none",
-            "--cpus=2", "--memory=2g", "--pids-limit=384",
-            "--mount", f"type=bind,source={folder},target=/cache,readonly", image]
+    command = ["docker", "run", "--rm", "--pull=never", "--platform=linux/amd64", "--network=none",
+               "--cpus=2", "--memory=2g", "--pids-limit=384"]
+    if folder is None:
+        return command + ["--user=65534:65534", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                          "--read-only", "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=384m,mode=1777",
+                          "-i", image]
+    return command + ["--mount", f"type=bind,source={folder},target=/cache,readonly", image]
 
 
-def run_isolated(folder, image, arguments, *, stdout=None, timeout=1200):
+def run_isolated(folder, image, arguments, *, stdin=None, stdout=None, timeout=1200):
+    require((folder is None) == (stdin is not None), "SOURCE")
     with reservation("container") as owner, tempfile.TemporaryDirectory() as tmp:
         command = container(folder, image)
         cidfile = Path(tmp) / "cid"
         command[-1:-1] = ["--name", "bmkit-" + owner.identity, "--label",
                           LABEL + owner.identity, "--cidfile", cidfile]
         try:
-            subprocess.run(command + arguments, check=True, timeout=timeout, stdout=stdout)
+            subprocess.run(command + arguments, check=True, timeout=timeout, stdin=stdin,
+                           stdout=stdout, stderr=subprocess.PIPE if folder is None else None)
         finally:
             if cidfile.is_file():
                 owner.identifier = cidfile.read_text().strip() or None
