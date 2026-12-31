@@ -213,6 +213,38 @@ def drained(root):
           and not (root / "accepting").is_symlink(), "QUEUE")
 
 
+def precheck(root, manifest, profile):
+    check(profile in PROFILES, "PROFILE")
+
+    def sources():
+        digest(CODEX_PATH, CODEX_BIN)
+        if profile == "installed":
+            digest(NODE_PATH, NODE_BIN)
+        else:
+            digest(MIRROR, NODE_ARCHIVE)
+
+    if not root.exists():
+        state = inspect(root, manifest)
+        sources()
+        check(not root.exists() and not root.is_symlink(), "STALE")
+        return state
+    with exclusive(root):
+        drained(root)
+        state = inspect(root, manifest)
+        current = state["current"]
+        if current is not None:
+            verify_tools(root / current, current)
+        if profile != current:
+            target = root / profile
+            if target.exists() or target.is_symlink():
+                verify_tools(target, profile)
+            else:
+                sources()
+        drained(root)
+        check(state == inspect(root, manifest), "STALE")
+        return state
+
+
 def change(root, manifest, mode, profile, before, approve):
     validate(before)
     check(mode in ("apply", "rollback") and root.resolve() == root
@@ -335,9 +367,12 @@ def execute(request):
     manifest = request["manifest"]
     command = request["command"]
     pending = root / "pending.json"
-    if command == "plan":
+    if command in ("plan", "prepare"):
         if pending.exists():
             return {"pending": True}
+        if command == "prepare":
+            check(request["before"] is None, "REQUEST")
+            return {"state": precheck(root, manifest, request["runtime"])}
         return {"state": inspect(root, manifest)}
     if command == "check":
         profile = request["runtime"]

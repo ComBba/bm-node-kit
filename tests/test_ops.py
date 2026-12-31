@@ -195,7 +195,7 @@ class Ops(unittest.TestCase):
                 content = path.read_bytes()
 
                 def run(*args, **kwargs):
-                    self.assertEqual(args[3], "plan")
+                    self.assertEqual(args[3], "prepare" if mode == "prepare" else "plan")
                     path.write_bytes(b"altered")
                     if mode == "rollback":
                         return {"current": "installed", "previous": "mirror"}

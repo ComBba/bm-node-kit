@@ -111,7 +111,7 @@ def remote(config, node, manifest, command, runtime=None, before=None, *, guard=
                 require(ok, "RECONNECT")
             require(child.wait(timeout=30) == 0, "REMOTE")
             require(isinstance(row, dict), "REMOTE")
-            if command == "plan" and set(row) == {"pending"}:
+            if command in ("plan", "prepare") and set(row) == {"pending"}:
                 require(row["pending"] is True, "REMOTE")
                 return None
             require(set(row) == {"state"}, "REMOTE")
@@ -206,7 +206,10 @@ def operate_locked(command, root, node, release, sha256, runtime):
     unchanged()
     require(session(config, guest_identity(node)) == "OK", "GUEST")
     args = (config, node, record["manifest"])
-    before = remote(*args, "plan", guard=unchanged)
+    if command == "prepare":
+        before = remote(*args, "prepare", runtime, guard=unchanged)
+    else:
+        before = remote(*args, "plan", guard=unchanged)
     unchanged()
     if before is None:
         require(command == "rollback", "PENDING")

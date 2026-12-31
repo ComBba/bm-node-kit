@@ -66,6 +66,7 @@ tests/test_lab_trace.py
 tests/test_managed.py
 tests/test_media.py
 tests/test_ops.py
+tests/test_ops_flow.py
 tests/test_plan.py
 tests/test_publish.py
 tests/test_supply.py
