@@ -1,6 +1,7 @@
 """재기동은 설치가 끝난 전용 사본과 별도 직렬 확인만 쓴다."""
 
 import base64
+from contextlib import ExitStack, nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -125,7 +126,6 @@ class Recovery(unittest.TestCase):
                     history.write_bytes(raw.replace(b"0.180.0", b"0.170.0"))
                 runtime = {"wrong": "mirror", "omitted": None}.get(case, "installed")
                 contents = history.read_bytes()
-                from contextlib import nullcontext
                 with (patch.object(r, "preflight", return_value=self.target),
                       patch.object(r, "load", return_value=record),
                       patch.object(r, "client_identity"), patch.object(r, "confirm_metadata"),
@@ -618,20 +618,27 @@ class Recovery(unittest.TestCase):
                     return []
 
                 r = self.recovery
-                with (patch.object(r, "preflight", return_value=self.target),
-                      patch.object(r, "load", return_value={"manifest": "b"*64}),
-                      patch.object(r, "client_identity"), patch.object(r, "confirm_metadata"),
-                      patch.object(r, "clone", return_value=folder),
-                      patch.object(r, "check_blob", side_effect=Invalid("DIGEST") if replace == "firmware" else None),
-                      patch.object(r, "copy_identity", side_effect=lambda path: copies[0]),
-                      patch.object(r, "check_space", side_effect=capacity), patch.object(r, "Monitor", side_effect=monitor),
-                      patch.object(r.socket, "socket") as sock,
-                      patch.object(r.subprocess, "Popen", side_effect=start) as launch,
-                      patch.object(r, "authenticate", side_effect=authenticate),
-                      patch.object(r, "remote", return_value={"current": None, "previous": None}),
-                      patch.object(r, "session", return_value="OK"), patch.object(r, "roundtrip") as sftp,
-                      patch.object(r, "stamp", create=True, side_effect=times),
-                      patch.object(r.sys, "stdout", new_callable=io.StringIO) as output):
+                with ExitStack() as stack:
+                    def stub(name, **kwargs):
+                        return stack.enter_context(patch.object(r, name, **kwargs))
+
+                    stub("preflight", return_value=self.target)
+                    stub("load", return_value={"manifest": "b"*64})
+                    stub("client_identity")
+                    stub("confirm_metadata")
+                    stub("clone", return_value=folder)
+                    stub("check_blob", side_effect=Invalid("DIGEST") if replace == "firmware" else None)
+                    stub("copy_identity", side_effect=lambda path: copies[0])
+                    stub("check_space", side_effect=capacity)
+                    stub("Monitor", side_effect=monitor)
+                    sock = stack.enter_context(patch.object(r.socket, "socket"))
+                    launch = stack.enter_context(patch.object(r.subprocess, "Popen", side_effect=start))
+                    stub("authenticate", side_effect=authenticate)
+                    stub("remote", return_value={"current": None, "previous": None})
+                    stub("session", return_value="OK")
+                    sftp = stub("roundtrip")
+                    stub("stamp", side_effect=times)
+                    output = stack.enter_context(patch.object(r.sys, "stdout", new_callable=io.StringIO))
                     sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 23456)
                     if replace:
                         with self.assertRaisesRegex(Invalid, failures[replace]):
