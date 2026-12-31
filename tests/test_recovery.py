@@ -549,6 +549,32 @@ class Recovery(unittest.TestCase):
                 self.assertNotIn("private-synthetic", err.getvalue())
                 run.assert_not_called()
 
+    def test_clone_requires_install_writes_before_disk_inspection(self):
+        from bmkit.monitor import WRITES
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.prior(root)
+            idle = {"target": dict.fromkeys(WRITES, 0)}
+            (root / "run-install/install.writes.json").write_text(json.dumps([idle, idle]))
+            with self.assertRaisesRegex(Invalid, "NO_IO"):
+                self.recovery.clone(root, "b"*64)
+
+    def test_serial_replacement_stops_before_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "serial"
+            path.write_bytes(self.log)
+            other = path.with_name("other")
+            other.write_bytes(self.log)
+            with patch("os.open", side_effect=AssertionError("opened")) as read, self.assertRaisesRegex(Invalid, "SERIAL"):
+                self.recovery.serial_bytes(path, other.lstat())
+            read.assert_not_called()
+
+    def test_restart_markers_must_bracket_host_identity(self):
+        prelogin, host, ready = self.log.splitlines(keepends=True)
+        for data in (prelogin + ready + host, host + prelogin + ready):
+            with self.subTest(data=data), self.assertRaisesRegex(Invalid, "REBOOT"):
+                self.recovery.confirm(data, self.key)
+
     def test_virtual_boot_protocol_records_real_boundaries_only_for_unchanged_copy(self):
         import io
         import json
@@ -560,13 +586,17 @@ class Recovery(unittest.TestCase):
                     "before-cont": "SPACE", "pre-io": "INITIAL_IO", "serial": "SERIAL",
                     "access": "HOST_ID", "firmware": "DIGEST", "before-launch": "REPLACED",
                     "monitor": "QMP", "late-install": "REINSTALL", "exit": "QEMU_EXIT",
-                    "final-key": "HOST_ID"}
+                    "final-key": "HOST_ID", "paused": "TIMEOUT", "failed": "FIRSTBOOT",
+                    "final-io": "NO_IO", "trust": "ORIGINAL", "spent": "PROVENANCE"}
         for replace in (*failures, None):
             with self.subTest(replace=replace), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp).resolve()
                 self.prior(root)
                 folder = root / ("run-recovery-" + "a"*16)
                 folder.mkdir()
+                if replace == "spent":
+                    (root / "run-install/spent").write_text("f"*64 + "\n")
+                children = []
                 copies = [1]
                 calls = []
                 before = {"target": dict.fromkeys(WRITES, 0)}
@@ -586,10 +616,12 @@ class Recovery(unittest.TestCase):
                             path.rename(folder / "old-log")
                         path.symlink_to(folder / "restart-1.log")
                     else:
-                        (folder / log).write_bytes(self.log)
+                        data = b"BM_FIRSTBOOT_FAIL\n" if replace == "failed" else self.log
+                        (folder / log).write_bytes(data)
                     child = MagicMock()
                     child.__enter__.return_value = child
-                    child.poll.return_value = 0
+                    children.append(child)
+                    child.poll.return_value = None if replace == "monitor" else 0
                     child.wait.return_value = 7 if replace == "exit" else 0
                     if replace == "prelaunch":
                         copies[0] += 1
@@ -598,8 +630,13 @@ class Recovery(unittest.TestCase):
                 def monitor(child):
                     instance = MagicMock()
                     initial = "running" if replace == "monitor" else "prelaunch"
-                    instance.state.side_effect = [initial, "running", "shutdown"]
-                    instance.snapshot.side_effect = [after if replace == "pre-io" else before, after]
+                    running = "paused" if replace == "paused" else "running"
+                    instance.state.side_effect = [initial, running, "shutdown", "shutdown"]
+                    if replace == "trust":
+                        (root / "run-install/spent").write_bytes(b"changed")
+                    instance.snapshot.side_effect = [
+                        after if replace == "pre-io" else before,
+                        before if replace == "final-io" else after]
                     def execute(command):
                         calls.append(command)
                         if command == "quit":
@@ -655,6 +692,11 @@ class Recovery(unittest.TestCase):
                     if replace:
                         with self.assertRaisesRegex(Invalid, failures[replace]):
                             r.run(root, "node02", "noble-r9700-v1", "f"*64)
+                        if replace == "monitor":
+                            children[0].terminate.assert_called_once_with()
+                            children[0].wait.assert_called_once_with(timeout=30)
+                        if replace in ("failed", "paused"):
+                            sftp.assert_not_called()
                         if replace in ("serial", "access"):
                             self.assertEqual(launch.call_count, 2)
                             self.assertEqual(sftp.call_count, 1)
@@ -662,9 +704,9 @@ class Recovery(unittest.TestCase):
                             self.assertEqual(list(folder.glob("*.json")), [folder / "restart-1.json"])
                             self.assertFalse((folder / "restart-3.log").exists())
                             continue
-                        if replace in ("space", "firmware", "before-launch"):
+                        if replace in ("space", "firmware", "before-launch", "spent"):
                             launch.assert_not_called()
-                        if replace in ("space", "prelaunch", "before-cont", "pre-io", "monitor"):
+                        if replace in ("space", "prelaunch", "before-cont", "pre-io", "monitor", "trust"):
                             self.assertNotIn("cont", calls)
                             sftp.assert_not_called()
                         self.assertEqual(output.getvalue(), "")
@@ -674,6 +716,8 @@ class Recovery(unittest.TestCase):
                     self.assertEqual(sftp.call_count, 3)
                     self.assertEqual(sorted(p.name for p in root.glob("reconnect-*")),
                                      ["reconnect-" + "a"*16 + f"-{i}" for i in (1, 2, 3)])
+                    for child in children:
+                        child.wait.assert_called_once_with(timeout=30)
                     self.assertEqual(calls, ["cont", "system_powerdown", "quit"] * 3)
                     outputs = [json.loads(row) for row in output.getvalue().splitlines()]
                     self.assertEqual([row["cycle"] for row in outputs], [1, 2, 3])

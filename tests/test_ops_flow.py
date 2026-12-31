@@ -378,3 +378,39 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.stamp(self.history), before)
         self.assertEqual(ops.recovery_check(retry, self.record), active)
         self.assertEqual(managed.inspect(self.root, self.record["manifest"]), changed)
+
+    def test_recheck_blocks_prepare_and_apply_even_if_connection_recovers(self):
+        self.reconnect_failure()
+        for action in ("prepare", "apply"):
+            with self.subTest(action=action):
+                self.assertIn("[RECOVERY]", self.cli(action, "mirror", expected=2))
+
+    def test_recheck_requires_exact_backup_in_guest_check_response(self):
+        self.reconnect_failure()
+        saved = self.stamp(self.history)
+
+        def different(*args, **kwargs):
+            answer = self.exchange(*args, **kwargs)
+            return answer | {"previous": None} if args[3] == "check" else answer
+
+        with patch.object(ops, "remote", side_effect=different):
+            self.assertIn("[RECOVERY_CHANGED]", self.cli("rollback", expected=2))
+        self.assertEqual(self.stamp(self.history), saved)
+
+    def test_recheck_marker_change_during_plan_is_detected(self):
+        self.reconnect_failure()
+        retry = self.folder / "recovery-check.json"
+
+        def changed(*args, **kwargs):
+            answer = self.exchange(*args, **kwargs)
+            retry.write_bytes(ops.encode_result(self.record, {"recheck": "requested"}))
+            return answer
+
+        with patch.object(ops, "remote", side_effect=changed):
+            self.assertIn("[RECOVERY_CHANGED]", self.cli("plan", "mirror", expected=2))
+
+    def test_new_pending_cannot_replace_a_bound_recheck(self):
+        self.reconnect_failure()
+        with patch.object(ops, "remote", return_value=None) as exchange:
+            self.assertIn("[RECOVERY_CHANGED]", self.cli("rollback", expected=2))
+            self.assertEqual([c.args[3] for c in exchange.call_args_list], ["plan"])
