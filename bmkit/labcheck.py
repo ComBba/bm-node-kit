@@ -54,12 +54,14 @@ def trust(folder, port, data, expected):
 def options(folder, port):
     require(type(port) is int and 1024 <= port <= 65535, "PORT")
     require(folder.is_absolute() and not re.search(r'[\x00-\x1f\x7f"\\%$]', str(folder)), "SSH_PATH")
-    settings = ["BatchMode=yes", "StrictHostKeyChecking=yes", "ControlMaster=no",
+    # -i는 파일이 없어지면 무시되어 기본 키 경로가 다시 선택될 수 있다.
+    settings = ['IdentityFile="' + str(folder.parent / "lab-key") + '"',
+                "BatchMode=yes", "StrictHostKeyChecking=yes", "ControlMaster=no",
                 "ControlPath=none", "IdentityAgent=none", "ForwardAgent=no", "IdentitiesOnly=yes",
                 "PreferredAuthentications=publickey", "ConnectTimeout=10", "UpdateHostKeys=no",
                 "GlobalKnownHostsFile=/dev/null", 'UserKnownHostsFile="' + str(folder / "known_hosts") + '"',
                 "HostKeyAlgorithms=ssh-ed25519", f"Port={port}"]
-    return ["-F", "/dev/null", "-i", str(folder.parent / "lab-key"),
+    return ["-F", "/dev/null",
             *(word for option in settings for word in ("-o", option))]
 
 

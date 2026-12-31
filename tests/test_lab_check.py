@@ -207,3 +207,24 @@ class LabCheck(unittest.TestCase):
         for name in ("unexpected%h", "line\nbreak", 'quote"', "path\\name", "path$variable"):
             with self.subTest(name=name), self.assertRaises(Invalid):
                 self.check.options(self.root / name, 23456)
+
+    def test_openssh_never_selects_default_identities_if_lab_file_disappears(self):
+        import subprocess
+        folder = self.root / "space inside" / "run-install"
+        folder.mkdir(parents=True)
+        identity = folder.parent / "lab-key"
+        options = self.check.options(folder, 23456)
+
+        # -G는 설정을 출력하고 종료한다. 키 생성·읽기·접속 없이 경로 선택만 본다.
+        for present in (False, True):
+            with self.subTest(present=present):
+                if present:
+                    identity.touch(mode=0o600)
+                result = subprocess.run(["ssh", "-G", *options, "-T", self.check.DEST],
+                                        stdin=subprocess.DEVNULL, capture_output=True, check=True,
+                                        timeout=10, text=True)
+                paths = [line.split(" ", 1)[1] for line in result.stdout.splitlines()
+                         if line.startswith("identityfile ")]
+                self.assertTrue(paths == [str(identity)], "LAB_IDENTITY_ONLY")
+                self.assertTrue("identityagent none" in result.stdout.splitlines())
+                self.assertEqual(identity.exists(), present)
