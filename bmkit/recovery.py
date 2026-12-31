@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import stat
@@ -21,6 +22,32 @@ from .ops import remote
 from .monitor import Monitor, compare
 from .supply import check_blob, external_root
 from .validation import Invalid, evidence, load, require
+
+
+def memory():
+    # 게스트 5 GiB에 실행기 여유 1 GiB를 더한다. 지표가 없으면 시작하지 않는다.
+    minimum = 6 * 1024**3
+    if sys.platform == "darwin":
+        status = subprocess.check_output(
+            ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level", "hw.memsize"],
+            stderr=subprocess.DEVNULL, timeout=10)
+        report = subprocess.check_output(["/usr/bin/memory_pressure", "-Q"],
+                                         stderr=subprocess.DEVNULL, timeout=10)
+        total = re.fullmatch(rb"1\n([0-9]+)\n?", status)
+        free = re.findall(rb"(?m)^System-wide memory free percentage: ([0-9]+)%$", report)
+        require(total and len(free) == 1 and 32 <= int(free[0]) <= 100
+                and int(total[1]) * int(free[0]) >= 100 * minimum, "MEMORY")
+    else:
+        require(sys.platform == "linux", "MEMORY")
+        data = Path("/proc/meminfo").read_bytes()
+        free = re.findall(rb"(?m)^MemAvailable:[ \t]+([0-9]+) kB$", data)
+        require(len(free) == 1 and int(free[0]) * 1024 >= minimum, "MEMORY")
+
+
+def resources(folder):
+    extra = 256 * 1024**2 if sys.platform == "darwin" else 0
+    check_space(folder, replica=True, extra=extra)
+    memory()
 
 
 def command(target, port, cycle):
@@ -82,7 +109,7 @@ def clone(root, manifest):
             and vars_info.st_size == FIRMWARE["OVMF_VARS_4M.ms.fd"][0], "FIRMWARE")
     folder = root / "run-recovery"
     folder.mkdir(mode=0o700)
-    copy_installed(root, folder, manifest)
+    copy_installed(root, folder, manifest, guard=resources)
     for name in FIRMWARE:
         shutil.copyfile(source / name, folder / name)
     return folder
@@ -114,6 +141,8 @@ def boot(folder, target, fingerprint, cycle, manifest, runtime, identity):
     require(not serial.exists() and not serial.is_symlink(), "OUTPUT")
     check_blob(folder, "OVMF_CODE_4M.ms.fd", FIRMWARE["OVMF_CODE_4M.ms.fd"])
     argv = command(target, port, cycle)
+    resources(folder)
+    require(copy_identity(folder) == identity, "REPLACED")
     requested, requested_at = stamp()
     with (folder / f"restart-{cycle}.stderr").open("xb") as log, \
          subprocess.Popen(argv, cwd=folder, stdin=subprocess.PIPE,
@@ -122,8 +151,8 @@ def boot(folder, target, fingerprint, cycle, manifest, runtime, identity):
             monitor = Monitor(child)
             require(monitor.state() == "prelaunch", "QMP")
             initial = monitor.snapshot("install")
+            resources(folder)
             require(copy_identity(folder) == identity, "REPLACED")
-            check_space(folder, replica=True)
             start, started_at = stamp()
             monitor.call("cont")
             while True:
@@ -174,18 +203,19 @@ def trusted_source(folder):
 
 def run(prepared, node, release, sha256, runtime=None):
     root = external_root(prepared)
+    resources(root)
     receipt = load(root / "receipt.json", outside=True)
     target = preflight(root, receipt, node, release, sha256)
     client_identity(root, confirm_metadata(root, receipt))
     require(target == expected(node) and runtime in (None, "installed", "mirror"), "SCOPE")
-    check_space(root, replica=True)
+    resources(root)
     source = root / "run-install"
     fingerprint, key = trusted_source(source)
     folder = clone(root, receipt["manifest"])
     identity = copy_identity(folder)
     results = []
     for cycle in (1, 2, 3):
-        check_space(root, replica=True)
+        resources(root)
         require(trusted_source(source) == (fingerprint, key), "HOST_CHANGED")
         require(copy_identity(folder) == identity, "REPLACED")
         results.append(boot(folder, target, fingerprint, cycle, receipt["manifest"], runtime, identity))

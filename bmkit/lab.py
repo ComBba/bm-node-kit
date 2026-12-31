@@ -353,7 +353,7 @@ def installed_source(installed, root, case, record, node, release, sha256):
     return source
 
 
-def copy_installed(root, destination, digest, *, installed=None):
+def copy_installed(root, destination, digest, *, installed=None, guard=None):
     # 종료 후 기록과 다시 맞춘 설치본의 별도 사본만 쓴다. 허가용 created 표식은 만들지 않는다.
     folder = (installed or root) / "run-install"
     source = folder / "blank.raw"
@@ -375,7 +375,11 @@ def copy_installed(root, destination, digest, *, installed=None):
     empty, recorded = load(folder / "install.comparison.json", outside=True)
     installation_change(empty, recorded)
     require(snapshot(folder) == recorded, "POST_INSTALL")
+    if guard is not None:
+        guard(destination)
     copy_disk(source, disk)
+    if guard is not None:
+        guard(destination)
     require(not source.samefile(disk) and snapshot(destination)["blank.raw"][-1]
             == recorded["blank.raw"][-1], "COPY")
 

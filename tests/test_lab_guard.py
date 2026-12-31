@@ -531,6 +531,21 @@ class Launch(unittest.TestCase):
             with patch.object(self.lab, "check_space"):
                 self.lab.copy_installed(root, destination, digest)
             copied = destination / "blank.raw"
+            # 재부팅 사본에서만 호출자가 추가한 메모리와 쓰기 여유도 앞뒤로 강제한다.
+            replica = root / "run-recovery"
+            replica.mkdir()
+            phases = []
+            def extra(path):
+                self.assertEqual(path, replica)
+                phases.append((replica / "blank.raw").exists())
+                if phases[-1]:
+                    raise ValueError("MEMORY")
+
+            with patch.object(self.lab, "check_space"), self.assertRaisesRegex(ValueError, "MEMORY"):
+                self.lab.copy_installed(root, replica, digest, guard=extra)
+            self.assertEqual(phases, [False, True])
+            self.assertFalse((replica / "blank.raw").samefile(original))
+            self.assertEqual((replica / "blank.raw").read_bytes(), b"verified host")
             self.assertNotEqual(copied.stat().st_ino, original.stat().st_ino)
             self.assertEqual(copied.read_bytes(), original.read_bytes())
             copied.write_bytes(b"disposable")

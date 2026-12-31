@@ -10,10 +10,78 @@ from unittest.mock import patch
 from bmkit.validation import Invalid
 
 
+class Budget(unittest.TestCase):
+    def test_macos_requires_normal_pressure_and_room_for_the_guest(self):
+        from bmkit import recovery as r
+        for pressure, gib, percent, ok in (
+                (1, 64, 32, True), (1, 64, 31, False), (2, 64, 99, False),
+                (1, 8, 74, False), (1, 8, 75, True), (1, 64, 110, False)):
+            with self.subTest(pressure=pressure, gib=gib, percent=percent), \
+                 patch.object(r.sys, "platform", "darwin"), \
+                 patch.object(r.subprocess, "check_output", side_effect=[
+                     f"{pressure}\n{gib*1024**3}\n".encode(),
+                     f"System-wide memory free percentage: {percent}%\n".encode()]) as capture:
+                if ok:
+                    r.memory()
+                else:
+                    with self.assertRaisesRegex(Invalid, "MEMORY"):
+                        r.memory()
+                self.assertEqual(capture.call_args_list[0].args[0],
+                                 ["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level", "hw.memsize"])
+                self.assertEqual(capture.call_args_list[1].args[0], ["/usr/bin/memory_pressure", "-Q"])
+        for status, data in ((b"", b"free"), (b"1\n1024\n", b"100%")):
+            with patch.object(r.sys, "platform", "darwin"), \
+                 patch.object(r.subprocess, "check_output", side_effect=[status, data]), \
+                 self.assertRaisesRegex(Invalid, "MEMORY"):
+                r.memory()
+
+    def test_darwin_copy_reserves_working_space_above_eight_gib(self):
+        from bmkit import recovery as r
+        with patch.object(r.sys, "platform", "darwin"), patch.object(r, "memory", create=True) as ram, \
+             patch.object(r.shutil, "disk_usage") as usage:
+            usage.return_value.free = 8 * 1024**3 + 256 * 1024**2 - 1
+            with self.assertRaisesRegex(Invalid, "SPACE"):
+                r.resources(Path.cwd())
+            ram.assert_not_called()
+            usage.return_value.free += 1
+            r.resources(Path.cwd())
+            ram.assert_called_once_with()
+
+    def test_linux_does_not_assume_low_pressure_or_a_small_apfs_reserve(self):
+        from bmkit import recovery as r
+        with patch.object(r.sys, "platform", "linux"), patch.object(r.shutil, "disk_usage") as usage, \
+             patch.object(Path, "read_bytes") as data:
+            usage.return_value.free = 16 * 1024**3 - 1
+            with self.assertRaisesRegex(Invalid, "SPACE"):
+                r.resources(Path.cwd())
+            data.assert_not_called()
+            usage.return_value.free += 1
+            for invalid in (b"", b"MemFree: 9999999 kB", b"MemAvailable: 6291455 kB\n"):
+                data.return_value = invalid
+                with self.assertRaisesRegex(Invalid, "MEMORY"):
+                    r.resources(Path.cwd())
+            data.return_value = b"MemFree: 12 kB\nMemAvailable:  6291456 kB\n"
+            r.resources(Path.cwd())
+
+    def test_check_space_before_reading_media_or_client_keys(self):
+        from bmkit import recovery as r
+        with tempfile.TemporaryDirectory() as tmp, patch.object(r, "load", return_value={}), \
+             patch.object(r, "preflight", return_value=r.expected("node02")) as check, \
+             patch.object(r, "client_identity") as keys, patch.object(r, "confirm_metadata"), \
+             patch.object(r, "check_space", side_effect=Invalid("SPACE")), \
+             self.assertRaisesRegex(Invalid, "SPACE"):
+            try:
+                r.run(Path(tmp).resolve(), "node02", "noble-r9700-v1", "c"*64)
+            finally:
+                check.assert_not_called()
+                keys.assert_not_called()
+
+
 class Recovery(unittest.TestCase):
     def setUp(self):
         from bmkit import recovery
         self.recovery = recovery
+        self.enterContext(patch.object(recovery, "memory", create=True))
         self.target = recovery.expected("node02")
         self.key = "SHA256:" + base64.b64encode(hashlib.sha256(b"test").digest()).decode().rstrip("=")
         self.log = b"BM_FIRSTBOOT_PRELOGIN\nBM_HOST_ID " + self.key.encode() + b"\nBM_FIRSTBOOT_SSH_OK\n"
@@ -45,7 +113,7 @@ class Recovery(unittest.TestCase):
                 with self.assertRaisesRegex(Invalid, "SPACE"):
                     self.recovery.run(root, "node02", "noble-r9700-v1", "f"*64)
                 clone.assert_not_called()
-                usage.return_value.free += 1
+                usage.return_value.free += 1 + 256 * 1024**2
                 def first(*args):
                     usage.return_value.free -= 1
                     return {"within_5_minutes_after_marker":True}
@@ -245,7 +313,7 @@ class Recovery(unittest.TestCase):
                     instance.call.side_effect = execute
                     return instance
 
-                def capacity(path, *, replica):
+                def capacity(path, *, replica, extra=0):
                     self.assertTrue(replica)
                     if path == folder and replace == "space":
                         raise Invalid("SPACE")
@@ -258,7 +326,7 @@ class Recovery(unittest.TestCase):
                       patch.object(r, "copy_identity", side_effect=lambda path: copies[0]),
                       patch.object(r, "check_space", side_effect=capacity), patch.object(r, "Monitor", side_effect=monitor),
                       patch.object(r.socket, "socket") as sock,
-                      patch.object(r.subprocess, "Popen", side_effect=start),
+                      patch.object(r.subprocess, "Popen", side_effect=start) as launch,
                       patch.object(r, "authenticate", return_value=[]),
                       patch.object(r, "session", return_value="OK"), patch.object(r, "roundtrip") as sftp,
                       patch.object(r, "stamp", create=True, side_effect=times),
@@ -267,6 +335,8 @@ class Recovery(unittest.TestCase):
                     if replace:
                         with self.assertRaisesRegex(Invalid, "SPACE" if replace == "space" else "REPLACED"):
                             r.run(root, "node02", "noble-r9700-v1", "f"*64)
+                        if replace == "space":
+                            launch.assert_not_called()
                         if replace in ("space", "prelaunch"):
                             self.assertNotIn("cont", calls)
                             sftp.assert_not_called()
