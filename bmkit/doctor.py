@@ -149,25 +149,38 @@ def report(node, results, previous, now, failures=None):
             "checks": checks}, 3 if passed else 1
 
 
-def history(path, manifest):
+def history_record(path, manifest):
+    """정책과 구판 항목을 그대로 둔 채 진단 전후에 비교할 기록을 읽는다."""
     if not path.exists() and not path.is_symlink():
-        return {}
+        return None
     data = load(path, outside=True)
-    require(isinstance(data, dict) and set(data) in ({"manifest", "success"},
-                                                        {"manifest", "success", "workdir_policy"})
+    require(isinstance(data, dict) and set(data) in (
+                {"manifest", "success"}, {"manifest", "success", "workdir_policy"})
             and data["manifest"] == manifest and isinstance(data["success"], dict), "HISTORY")
+    if "workdir_policy" in data:
+        require(data["workdir_policy"] == "access-v1", "HISTORY")
     success = data["success"]
+    require(set(success) <= PROBES.keys() | {"orca_runtime"}
+            and not {"orca_runtime", "node_mirror"} <= success.keys(), "HISTORY")
+    for value in success.values():
+        timestamp(value)
+    return data
+
+
+def access_times(record):
+    if record is None:
+        return {}
+    success = record["success"].copy()
     # 초기 실험에서 orca_runtime은 Node 보관본만 확인했다.
     if "orca_runtime" in success:
-        require("node_mirror" not in success, "HISTORY")
         success["node_mirror"] = success.pop("orca_runtime")
-    require(set(success) <= PROBES.keys(), "HISTORY")
-    validated = {key: timestamp(value) for key, value in success.items()}
-    if "workdir_policy" not in data:
-        validated.pop("workdir", None)
-    else:
-        require(data["workdir_policy"] == "access-v1", "HISTORY")
-    return validated
+    if "workdir_policy" not in record:
+        success.pop("workdir", None)
+    return success
+
+
+def history(path, manifest):
+    return access_times(history_record(path, manifest))
 
 
 def atomic(path, data):
@@ -293,11 +306,13 @@ def doctor(prepared, node, release, sha256):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise Invalid("DOCTOR_BUSY") from exc
-        previous = history(path, manifest)
+        previous = history_record(path, manifest)
         results, failures = probe(root, node, release, sha256)
         now = datetime.now(KST).isoformat(timespec="seconds")
-        result, status = report(node, results, previous, now, failures)
-        require(history(path, manifest) == previous, "HISTORY_CHANGED")
+        if previous is not None:
+            require(all(value <= now for value in previous["success"].values()), "HISTORY")
+        result, status = report(node, results, access_times(previous), now, failures)
+        require(history_record(path, manifest) == previous, "HISTORY_CHANGED")
         if result["checks"]["host_id"]["status"] == "PASS":
             save(path, manifest, result)
         return result, status

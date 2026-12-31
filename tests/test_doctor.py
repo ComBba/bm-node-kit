@@ -310,6 +310,54 @@ class Doctor(unittest.TestCase):
                 self.diagnose()
         self.assertEqual(path.read_text(), changed)
 
+    def test_legacy_workdir_future_time_is_rejected_before_migration(self):
+        path = self.preparation()
+        original = json.dumps({"manifest": self.manifest,
+                               "success": {"workdir": "9999-01-01T00:00:00+09:00"}})
+        path.write_text(original)
+        with (patch.object(self.ops, "preflight"),
+              patch.object(self.ops, "probe", return_value=(self.success, {})),
+              self.assertRaisesRegex(Invalid, "^HISTORY$")):
+            self.diagnose()
+        self.assertEqual(path.read_text(), original)
+
+    def test_history_changes_hidden_by_migration_are_preserved(self):
+        path = self.preparation()
+        empty = {"manifest": self.manifest, "success": {}}
+        for before, after in (
+            ({"success": {"workdir": "2020-01-01T00:00:00+09:00"}},
+             {"success": {"workdir": "2020-01-02T00:00:00+09:00"}}),
+            ({}, {"workdir_policy": "access-v1"}),
+            ({"success": {"orca_runtime": self.now}}, {"success": {"node_mirror": self.now}}),
+        ):
+            path.write_text(json.dumps(empty | before))
+            changed = json.dumps(empty | after)
+
+            def probe(*args):
+                path.write_text(changed)
+                return self.success, {}
+
+            with (self.subTest(change=after), patch.object(self.ops, "preflight"),
+                  patch.object(self.ops, "probe", side_effect=probe)):
+                with self.assertRaisesRegex(Invalid, "^HISTORY_CHANGED$"):
+                    self.diagnose()
+                self.assertEqual(path.read_text(), changed)
+
+    def test_normal_legacy_migration_excludes_only_old_workdir_success(self):
+        path = self.preparation()
+        old = "2020-01-01T00:00:00+09:00"
+        path.write_text(json.dumps({"manifest": self.manifest,
+                                    "success": {"workdir": old, "sftp": old}}))
+        with (patch.object(self.ops, "preflight"),
+              patch.object(self.ops, "probe", return_value=({"host_id": True, "fresh_ssh": False}, {}))):
+            result, code = self.diagnose()
+        self.assertEqual(code, 1)
+        self.assertIsNone(result["checks"]["workdir"]["last_ok_kst"])
+        self.assertEqual(result["checks"]["sftp"]["last_ok_kst"], old)
+        self.assertEqual(json.loads(path.read_text())["workdir_policy"], "access-v1")
+        self.assertEqual(self.ops.history(path, self.manifest)["sftp"], old)
+        self.assertNotIn("workdir", self.ops.history(path, self.manifest))
+
     def test_busy_diagnosis_stops_without_outbound_attempt_or_history(self):
         import fcntl
         import os
