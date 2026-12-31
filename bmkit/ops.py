@@ -278,6 +278,9 @@ def operate_locked(command, root, node, release, sha256, runtime):
         if last["action"] == "rollback":
             require(last["state"] == before, "RECOVERY_CHANGED")
             remember({"rollback_from": reversed_pair(before), "observed": before})
+        elif last["action"] == "recover":
+            require(last["state"] == before, "RECOVERY_CHANGED")
+            remember(before)
 
     action = "recover"
     if restoring(recheck):

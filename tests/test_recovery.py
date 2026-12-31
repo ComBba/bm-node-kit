@@ -631,7 +631,7 @@ class Recovery(unittest.TestCase):
                     instance = MagicMock()
                     initial = "running" if replace == "monitor" else "prelaunch"
                     running = "paused" if replace == "paused" else "running"
-                    instance.state.side_effect = [initial, running, "shutdown", "shutdown"]
+                    instance.state.side_effect = [initial, running, "running", "shutdown"]
                     if replace == "trust":
                         (root / "run-install/spent").write_bytes(b"changed")
                     instance.snapshot.side_effect = [
@@ -680,6 +680,7 @@ class Recovery(unittest.TestCase):
                     stub("copy_identity", side_effect=lambda path: copies[0])
                     stub("check_space", side_effect=capacity)
                     stub("Monitor", side_effect=monitor)
+                    stack.enter_context(patch.object(r.time, "sleep", side_effect=lambda n: calls.append(("wait", n))))
                     sock = stack.enter_context(patch.object(r.socket, "socket"))
                     launch = stack.enter_context(patch.object(r.subprocess, "Popen", side_effect=start))
                     stub("authenticate", side_effect=authenticate)
@@ -718,7 +719,7 @@ class Recovery(unittest.TestCase):
                                      ["reconnect-" + "a"*16 + f"-{i}" for i in (1, 2, 3)])
                     for child in children:
                         child.wait.assert_called_once_with(timeout=30)
-                    self.assertEqual(calls, ["cont", "system_powerdown", "quit"] * 3)
+                    self.assertEqual(calls, ["cont", "system_powerdown", ("wait", 2), "quit"] * 3)
                     outputs = [json.loads(row) for row in output.getvalue().splitlines()]
                     self.assertEqual([row["cycle"] for row in outputs], [1, 2, 3])
                     for n, row in enumerate(outputs):
