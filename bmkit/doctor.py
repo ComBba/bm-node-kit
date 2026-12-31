@@ -70,6 +70,13 @@ def timestamp(value):
 CONNECTION_ERRORS = {"SSH_TIMEOUT", "NETWORK", "SSH_AUTH", "HOST_KEY_MISMATCH", "KEYSCAN_FAILED"}
 
 
+def scan_error(error):
+    if not isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        return False
+    return error.cmd == "ssh-keyscan" or (
+        isinstance(error.cmd, (tuple, list)) and bool(error.cmd) and error.cmd[0] == "ssh-keyscan")
+
+
 def connection_error(error):
     # 원문과 키, 호스트명을 노출하지 않는다. 인식한 진단도 신뢰 판정에는 쓰지 않는다.
     if isinstance(error, Invalid) and str(error) in {"HOST_ID", "HOST_CHANGED"}:
@@ -79,7 +86,7 @@ def connection_error(error):
     if isinstance(error, ConnectionError):
         return "NETWORK"
     if isinstance(error, subprocess.CalledProcessError):
-        if isinstance(error.cmd, list) and error.cmd[:1] == ["ssh-keyscan"]:
+        if scan_error(error):
             return "KEYSCAN_FAILED"
         if error.returncode == 255 and isinstance(error.stderr, bytes):
             last = error.stderr.rstrip().split(b"\n")[-1]
@@ -211,7 +218,11 @@ def probe(prepared, node, release, sha256):
     try:
         config = connect(prepared, node, release, sha256)
     except ERRORS as exc:
-        return {"host_id": False}, connection_error(exc)
+        # connect의 나머지 단계는 로컬 영수증·직렬 기록·키 쌍을 점검한다.
+        if scan_error(exc) or (isinstance(exc, Invalid)
+                               and str(exc) in {"HOST_ID", "HOST_CHANGED", "HOST_KEY"}):
+            return {"host_id": False}, connection_error(exc)
+        raise Invalid("LOCAL_EVIDENCE") from exc
     try:
         valid = session(config, guest_identity(node)) == "OK"
     except ERRORS as exc:

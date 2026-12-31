@@ -51,7 +51,8 @@ class Doctor(unittest.TestCase):
 
     def test_untrusted_identity_stops_remote_calls_and_raw_errors_never_reach_output(self):
         marker = "private-synthetic-response"
-        with patch.object(self.ops, "connect", side_effect=Invalid(marker)), \
+        error = subprocess.CalledProcessError(1, ["ssh-keyscan"], stderr=marker.encode())
+        with patch.object(self.ops, "connect", side_effect=error), \
              patch.object(self.ops, "session") as remote, patch.object(self.ops, "roundtrip") as copy:
             results, _ = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "0"*64)
             remote.assert_not_called()
@@ -369,3 +370,46 @@ class Doctor(unittest.TestCase):
                 self.assertEqual(second["checks"][name]["status"], "PASS")
             for name in ("gpu", "queue"):
                 self.assertEqual(second["checks"][name]["status"], "BLOCKED")
+
+    def test_missing_or_invalid_local_identity_is_input_error_and_keeps_history(self):
+        import io
+        from bmkit.__main__ import main
+        from bmkit.labcheck import client_identity
+        path = self.preparation()
+        self.ops.save(path, self.manifest, self.ops.report(self.node, self.success, {}, self.now)[0])
+        before = path.read_bytes(), path.stat().st_ino
+        args = ["bmkit", "doctor", "--lab", "--prepared", str(self.folder), "--node", self.node,
+                "--release", "noble-r9700-v1", "--sha256", "a"*64]
+        for condition in ("missing", "empty", "keygen", "invalid"):
+            if condition == "empty":
+                (self.folder / "lab-key").touch(mode=0o600)
+            def local(*unused):
+                if condition == "keygen":
+                    raise subprocess.CalledProcessError(1, ["ssh-keygen"], stderr=b"private")
+                if condition == "invalid":
+                    raise Invalid("KEY")
+                client_identity(self.folder, {})
+            with self.subTest(condition=condition), patch.object(sys, "argv", args), \
+                 patch.object(self.ops, "preflight"), patch.object(self.ops, "connect", side_effect=local), \
+                 patch.object(subprocess, "run") as remote, \
+                 patch.object(sys, "stdout", new_callable=io.StringIO) as out, \
+                 patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(main(), 2)
+                self.assertEqual(out.getvalue(), "")
+                self.assertNotIn("private", err.getvalue())
+                self.assertNotIn(str(self.folder), err.getvalue())
+                self.assertNotIn("BUILDER", err.getvalue())
+                remote.assert_not_called()
+                self.assertEqual((path.read_bytes(), path.stat().st_ino), before)
+
+    def test_remote_scan_failure_stays_a_diagnostic(self):
+        self.preparation()
+        for error, reason in ((subprocess.CalledProcessError(1, ["ssh-keyscan"]), "KEYSCAN_FAILED"),
+                              (subprocess.TimeoutExpired(["ssh-keyscan"], 1), "SSH_TIMEOUT"),
+                              (Invalid("HOST_CHANGED"), "HOST_KEY_MISMATCH")):
+            with self.subTest(reason=reason), patch.object(self.ops, "preflight"), \
+                 patch.object(self.ops, "connect", side_effect=error), patch.object(self.ops, "session") as call:
+                result, code = self.diagnose()
+                self.assertEqual(code, 1)
+                self.assertEqual(result["checks"]["host_id"]["reason"], reason)
+                call.assert_not_called()

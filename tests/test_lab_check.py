@@ -228,3 +228,18 @@ class LabCheck(unittest.TestCase):
                 self.assertTrue(paths == [str(identity)], "LAB_IDENTITY_ONLY")
                 self.assertTrue("identityagent none" in result.stdout.splitlines())
                 self.assertEqual(identity.exists(), present)
+
+    def test_linked_trust_storage_stops_before_keyscan(self):
+        import os
+        from unittest.mock import patch
+        record = self.root / "prior"
+        record.write_bytes(b"preserve")
+        known = self.root / "known_hosts"
+        for make in (os.link, os.symlink):
+            make(record, known)
+            with self.subTest(link=make.__name__), patch.object(self.check.subprocess, "run") as scan:
+                with self.assertRaisesRegex(Invalid, "HOST_FILE"):
+                    self.check.authenticate(self.root, 23456, "synthetic")
+                scan.assert_not_called()
+                self.assertEqual(record.read_bytes(), b"preserve")
+            known.unlink()
