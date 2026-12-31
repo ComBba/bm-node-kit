@@ -311,7 +311,7 @@ class Controller(unittest.TestCase):
         data = w.encode(dict.fromkeys(w.FILES, "example"))
         with (tempfile.TemporaryDirectory() as tmp, patch.object(w, "PARENT", Path(tmp).resolve()),
               patch.object(w, "DIGEST", hashlib.sha256(data).hexdigest()),
-              patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_name="bmlab")),
+              patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_name="bluemango")),
               patch.object(Path, "is_char_device", return_value=True),
               patch.object(w, "install", return_value="CREATED") as write,
               patch.object(os, "umask") as mask, patch.object(w, "diagnose", return_value="MISSING"),

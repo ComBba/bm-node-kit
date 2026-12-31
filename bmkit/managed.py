@@ -332,14 +332,14 @@ def guest_home(request):
     node, manifest = request["node"], request["manifest"]
     check(node in ("node01", "node02") and re.fullmatch("[a-f0-9]{64}", manifest), "REQUEST")
     check(sys.platform == "linux" and os.geteuid() != 0 and socket.gethostname() == node
-          and pwd.getpwuid(os.geteuid()).pw_name == "bmlab", "LAB_ONLY")
+          and pwd.getpwuid(os.geteuid()).pw_name == "bluemango", "LAB_ONLY")
     check(Path("/sys/class/dmi/id/sys_vendor").read_text().strip() == "QEMU"
           and Path("/sys/class/dmi/id/board_name").read_text().strip() == "LAB-BOARD-" + node[-2:]
           and Path("/dev/virtio-ports/org.bmkit.lab").is_char_device()
           and Path("/opt/bm/grant").read_text().strip() == manifest, "LAB_ONLY")
     home = Path.home()
     directory(home)
-    check(home == Path("/home/bmlab"), "LAB_ONLY")
+    check(home == Path("/home/bluemango"), "LAB_ONLY")
     return home / ".bmkit-lab"
 
 

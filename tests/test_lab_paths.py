@@ -92,6 +92,19 @@ class Early(unittest.TestCase):
         self.assertEqual(self.serial, [])
         self.channel.write.assert_not_called()
 
+    def test_ambiguous_account_never_requests_permission(self):
+        for key, value in (("identity", prepare.config("node02")["autoinstall"]["identity"] | {"username": "bmlab"}),
+                           ("user-data", {"users": [{"name": "bluemango"}]})):
+            with self.subTest(field=key):
+                cfg = prepare.config("node02")
+                cfg["autoinstall"][key] = value
+                self.origin = json.dumps(cfg).encode()
+                self.live.write_bytes(self.origin)
+                (self.cd / "autoinstall.yaml").write_bytes(self.origin)
+                self.manifest(labguard.checksum(self.payload))
+                self.refuse("ACCOUNT")
+                self.channel.write.assert_not_called()
+
     def test_wrong_item_stops_before_a_request(self):
         self.payload.write_bytes(b"changed")
         self.refuse("PAYLOAD")

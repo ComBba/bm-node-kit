@@ -29,6 +29,8 @@ test ! -e /etc/ssh/sshd_config.d/00-bm-lab.conf
 test ! -e /etc/ssh/bm-lab
 test ! -e /usr/local/bin/codex
 test ! -e /etc/systemd/system/bm-firstboot.service
+python3 -IB -c 'import runpy; runpy.run_path("labguard.py")["installed_home"](initial=True)'
+echo BM_HOME_VERIFIED
 mkdir /opt/bm/consumed
 cd kit
 sha256sum --quiet -c files.sha256
@@ -43,7 +45,7 @@ mkdir -p /run/sshd /etc/ssh/sshd_config.d
 mkdir /etc/ssh/bm-lab
 ssh-keygen -A >/dev/null
 ssh-keygen -lf /opt/bm/lab-key.pub >/dev/null
-install -m 0644 /opt/bm/lab-key.pub /etc/ssh/bm-lab/bmlab
+install -m 0644 /opt/bm/lab-key.pub /etc/ssh/bm-lab/bluemango
 set -o noclobber
 cat > /etc/ssh/sshd_config.d/00-bm-lab.conf <<'EOF'
 PermitRootLogin no

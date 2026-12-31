@@ -57,8 +57,8 @@ class Managed(unittest.TestCase):
 
         request = {"command": "plan", "manifest": self.manifest, "runtime": None,
                    "before": None, "node": "node02"}
-        expected = dict(platform="linux", uid=1000, host="node02", user="bmlab", vendor="QEMU",
-                        board="LAB-BOARD-02", port=True, grant=self.manifest, home="/home/bmlab")
+        expected = dict(platform="linux", uid=1000, host="node02", user="bluemango", vendor="QEMU",
+                        board="LAB-BOARD-02", port=True, grant=self.manifest, home="/home/bluemango")
         wrong = dict(platform="darwin", uid=0, host="node01", user="other", vendor="other",
                      board="LAB-BOARD-01", port=False, grant="b"*64, home="/other")
 

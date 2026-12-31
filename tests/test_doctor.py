@@ -581,7 +581,7 @@ class Doctor(unittest.TestCase):
                 steps = self.ops.guest_identity(node).split(" && ")
                 self.assertEqual(steps[-1], "echo OK")
                 self.assertCountEqual(steps[:-1], [
-                    f'test "$(hostname)" = {node}', 'test "$(id -un)" = bmlab',
+                    f'test "$(hostname)" = {node}', 'test "$(id -un)" = bluemango',
                     'test "$(cat /sys/class/dmi/id/sys_vendor)" = QEMU',
                     f'test "$(cat /sys/class/dmi/id/board_name)" = {board}',
                     "test -c /dev/virtio-ports/org.bmkit.lab",

@@ -153,7 +153,7 @@ def request(node, manifest):
     import pwd
 
     check(node == "node02" and sys.platform == "linux" and os.geteuid() != 0
-          and socket.gethostname() == node and pwd.getpwuid(os.geteuid()).pw_name == "bmlab"
+          and socket.gethostname() == node and pwd.getpwuid(os.geteuid()).pw_name == "bluemango"
           and Path("/sys/class/dmi/id/sys_vendor").read_text().strip() == "QEMU"
           and Path("/sys/class/dmi/id/board_name").read_text().strip() == "LAB-BOARD-02"
           and Path("/dev/virtio-ports/org.bmkit.lab").is_char_device()

@@ -212,7 +212,7 @@ def save(path, manifest, result):
 
 def guest_identity(node):
     target = expected(node)
-    return (f'test "$(hostname)" = {node} && test "$(id -un)" = bmlab && '
+    return (f'test "$(hostname)" = {node} && test "$(id -un)" = bluemango && '
             'test "$(cat /sys/class/dmi/id/sys_vendor)" = QEMU && '
             f'test "$(cat /sys/class/dmi/id/board_name)" = {target["board"]} && '
             'test -c /dev/virtio-ports/org.bmkit.lab && '

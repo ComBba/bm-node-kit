@@ -50,7 +50,7 @@ def config(node):
         "locale": "en_US.UTF-8",
         "keyboard": {"layout": "us"},
         "timezone": "Asia/Seoul",
-        "identity": {"hostname": node, "username": "bmlab", "password": lock},
+        "identity": {"hostname": node, "username": labguard.LAB_USER, "password": lock},
         "user-data": {"ssh_deletekeys": False, "disable_root": True, "ssh_pwauth": False},
         "network": {"version": 2, "renderer": "NetworkManager", "ethernets": {
             "wired": {"match": {"name": "en*"}, "dhcp4": True, "optional": True}}},

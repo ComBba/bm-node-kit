@@ -19,7 +19,7 @@ from .supply import external_root, release_files
 from .validation import Invalid, evidence, load, require
 
 HOST = "127.0.0.1"
-DEST = "bmlab@" + HOST
+DEST = "bluemango@" + HOST
 
 
 def serial_id(log):
@@ -184,7 +184,7 @@ def request_poweroff(prepared):
 def verify_guest(prepared, node, release, sha256, poweroff=False):
     args = connect(prepared, node, release, sha256)
     require(session(args, "hostname") == node, "HOSTNAME")
-    require(session(args, "id -un") == "bmlab", "ACCOUNT")
+    require(session(args, "id -un") == "bluemango", "ACCOUNT")
     require(session(args, "codex --version") == "codex-cli 0.180.0", "CODEX")
     require(session(args, "/opt/bm/node/bin/node --version") == "v24.22.3", "NODE")
     require(session(args, "systemctl is-active ssh.service") == "active", "SSH")

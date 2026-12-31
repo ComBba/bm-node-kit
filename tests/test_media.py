@@ -219,3 +219,54 @@ class Media(unittest.TestCase):
                       "persistent", "resume=/dev/test", "todisk=/dev/test", "url=example.iso"):
             with self.subTest(argument=extra), self.assertRaises(ValueError):
                 self.guard.live_source(argv + [extra], "/dev/sr0 iso9660 ro")
+
+    def test_single_installer_identity_and_fixed_home(self):
+        from bmkit import labcheck, workspace
+        from bmkit.validation import ROOT
+        cfg = self.make.config("node02")["autoinstall"]
+        self.assertEqual(cfg["identity"]["username"], "bluemango")
+        self.assertNotIn("users", cfg["user-data"])
+        self.assertEqual(workspace.PARENT, Path("/home") / cfg["identity"]["username"])
+        self.assertEqual(labcheck.DEST, cfg["identity"]["username"] + "@" + labcheck.HOST)
+        late = (ROOT / "builder/late.sh").read_text()
+        first = (ROOT / "builder/firstboot.sh").read_text()
+        self.assertLess(late.index("installed_home"), late.index("BM_LATE_APT"))
+        self.assertIn("/etc/ssh/bm-lab/bluemango", late)
+        self.assertIn("user=bluemango,", first)
+        self.assertLess(first.index("installed_home"), first.index("BM_FIRSTBOOT_PRELOGIN"))
+
+    def test_home_check_is_read_only_even_on_repetition_and_conflicts(self):
+        import os
+        import pwd
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        home = self.root / "bluemango"
+        account = dict(pw_name="bluemango", pw_uid=1000, pw_gid=1000, pw_dir=str(home))
+        def validate(*users, initial=True):
+            with (patch.object(self.guard, "HOME_ROOT", self.root),
+                  patch.object(pwd, "getpwall", return_value=[SimpleNamespace(**u) for u in users])):
+                self.guard.installed_home(initial=initial)
+        with self.assertRaises((ValueError, FileNotFoundError)):
+            validate(account)
+        self.assertFalse(home.exists())
+        home.mkdir(mode=0o700)
+        memo = home / "memo"
+        memo.write_text("keep")
+        account.update(pw_uid=os.getuid(), pw_gid=os.getgid())
+        for u in ([], [account, account], [account | {"pw_name": "other"}],
+                  [account | {"pw_dir": str(self.root)}], [account | {"pw_uid": os.getuid()+1}]):
+            with self.subTest(users=len(u)), self.assertRaises(ValueError):
+                validate(*u)
+        for _ in range(2):
+            validate(account)
+        (home / "bm-setup").mkdir()
+        with self.assertRaises(ValueError):
+            validate(account)
+        validate(account, initial=False)
+        self.assertEqual(memo.read_text(), "keep")
+        home.rename(self.root / "original")
+        home.symlink_to(self.root / "original")
+        with self.assertRaises(ValueError):
+            validate(account, initial=False)
+        self.assertTrue(home.is_symlink())
+        self.assertEqual(memo.read_text(), "keep")

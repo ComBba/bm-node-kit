@@ -2,10 +2,31 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
+
+LAB_USER = "bluemango"
+HOME_ROOT = Path("/home")
+
+
+def installed_home(*, initial):
+    """설치기가 만든 홈만 확인한다. 기존 폴더와 계정은 보정하지 않는다."""
+    import pwd
+
+    home = HOME_ROOT / LAB_USER
+    users = [u for u in pwd.getpwall() if u.pw_name == LAB_USER or u.pw_dir == str(home)]
+    check(len(users) == 1 and users[0].pw_name == LAB_USER and users[0].pw_dir == str(home)
+          and users[0].pw_uid > 0, "ACCOUNT")
+    info = home.lstat()
+    check(stat.S_ISDIR(info.st_mode) and home.resolve() == home
+          and (info.st_uid, info.st_gid) == (users[0].pw_uid, users[0].pw_gid)
+          and info.st_mode & 0o722 == 0o700, "HOME")
+    if initial:
+        check(not os.path.lexists(home / "bm-setup"), "PROJECT_EXISTS")
 
 
 def check(condition, code):
@@ -175,6 +196,12 @@ def early():
     config = json.loads(live.read_bytes())
     check(live.read_bytes() == (cd / "autoinstall.yaml").read_bytes(), "CONFIG")
     check(config["autoinstall"]["identity"]["hostname"] == target["node"], "HOSTNAME")
+    lock = "!"
+    check(config["autoinstall"]["identity"] == {
+        "hostname": target["node"], "username": LAB_USER, "password": lock
+    } and config["autoinstall"]["user-data"] == {
+        "ssh_deletekeys": False, "disable_root": True, "ssh_pwauth": False
+    }, "ACCOUNT")
     check(config["autoinstall"]["storage"]["config"][0]["match"] == {"serial": "BM-NO-TARGET"},
           "STORAGE")
     report = observe(target)
