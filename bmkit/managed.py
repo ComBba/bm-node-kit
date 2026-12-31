@@ -315,6 +315,15 @@ def read_message(fd, limit):
         check(len(data) < limit, "REMOTE")
 
 
+def read_packet(fd):
+    def unique(pairs):
+        data = dict(pairs)
+        check(len(data) == len(pairs), "DUPLICATE")
+        return data
+
+    return json.loads(read_message(fd, 4096).decode("utf-8"), object_pairs_hook=unique)
+
+
 def follow_up(profile):
     print(json.dumps({"verify": profile}), flush=True)
     return read_message(sys.stdin.fileno(), 32) == b"COMMIT\n"
@@ -349,8 +358,8 @@ def execute(request):
 
 if __name__ == "__main__":
     try:
-        data = read_message(sys.stdin.fileno(), 4096)
-        print(json.dumps(execute(json.loads(data))), flush=True)
+        request = read_packet(sys.stdin.fileno())
+        print(json.dumps(execute(request)), flush=True)
     except Exception:
         print('{"failed":true}', flush=True)
         raise SystemExit(2)

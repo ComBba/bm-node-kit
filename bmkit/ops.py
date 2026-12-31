@@ -77,7 +77,7 @@ def verify(config, node, profile):
 
 
 def receive(child):
-    return json.loads(managed.read_message(child.stdout.fileno(), 4096))
+    return managed.read_packet(child.stdout.fileno())
 
 
 def remote(config, node, manifest, command, runtime=None, before=None):
@@ -100,9 +100,11 @@ def remote(config, node, manifest, command, runtime=None, before=None):
                 row = receive(child)
                 require(ok, "RECONNECT")
             require(child.wait(timeout=30) == 0, "REMOTE")
-            if command == "plan" and row == {"pending": True}:
+            require(isinstance(row, dict), "REMOTE")
+            if command == "plan" and set(row) == {"pending"}:
+                require(row["pending"] is True, "REMOTE")
                 return None
-            require(isinstance(row, dict) and set(row) == {"state"}, "REMOTE")
+            require(set(row) == {"state"}, "REMOTE")
             return managed.validate(row["state"])
         finally:
             if child.poll() is None:

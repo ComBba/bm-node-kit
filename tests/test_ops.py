@@ -219,6 +219,16 @@ class Ops(unittest.TestCase):
             self.ops.operation("prepare", *args, "installed")
             self.ops.validate_stage(path, self.preview("installed"))
 
+    def test_recovery_request_needs_a_literal_boolean_pending_response(self):
+        from unittest.mock import MagicMock
+        child = MagicMock()
+        child.__enter__.return_value = child
+        child.poll.return_value = child.wait.return_value = 0
+        for marker in (1, 1.0, "yes", False):
+            with self.subTest(marker=marker), patch.object(self.ops, "receive", return_value={"pending": marker}), \
+                 patch.object(self.ops.subprocess, "Popen", return_value=child), self.assertRaises(Invalid):
+                self.ops.remote([], self.node, "a"*64, "plan")
+
     def test_gate_only_commits_after_exact_runtime_and_fresh_connection(self):
         import io
         from unittest.mock import MagicMock
@@ -322,6 +332,33 @@ class Channel(unittest.TestCase):
              patch("select.select", side_effect=bounded):
             sender.write(payload)
             return pool.submit(listen).result(timeout=1)
+
+    def test_duplicate_guest_fields_cannot_choose_the_last_target(self):
+        for line in (b'{"verify":"installed","verify":"mirror"}\n',
+                     b'{"state":{"previous":null,"current":null,"current":"installed"}}\n'):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                self.exchange(line)
+
+    def test_duplicate_request_fields_never_reach_the_guest(self):
+        # 실제 원격 실행 진입점에서 요청 중복을 검사한다. 게스트 조회가 시작되면 실패한다.
+        import io
+        import os
+        import runpy
+        import socket
+
+        read, write = os.pipe()
+        with os.fdopen(write, "wb") as out:
+            out.write(b'{"command":"plan","command":"rollback","manifest":"' + b"a"*64 +
+                      b'","node":"node02","runtime":null,"before":null}\n')
+        with os.fdopen(read, "r") as source, patch.object(sys, "stdin", source), \
+             patch.object(sys, "stdout", new_callable=io.StringIO) as output, \
+             patch.object(sys, "platform", "linux"), patch.object(os, "geteuid", return_value=1000), \
+             patch.object(socket, "gethostname", return_value="synthetic") as host:
+            with self.assertRaises(SystemExit) as failure:
+                runpy.run_path(self.managed.__file__, run_name="__main__")
+            self.assertEqual(failure.exception.code, 2)
+            self.assertEqual(output.getvalue(), '{"failed":true}\n')
+            host.assert_not_called()
 
     def test_partial_reply_has_a_deadline_even_with_open_pipe(self):
         with self.assertRaisesRegex(ValueError, "REMOTE_TIMEOUT"):

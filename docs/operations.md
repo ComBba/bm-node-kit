@@ -57,7 +57,7 @@ python3 -B -m bmkit doctor "$@"
 - `installed`는 설치한 두 도구를 가리킨다. `mirror`는 서명 검증한 고정 아카이브에서 Linux x86_64용 Node 실행 파일만 별도로 복원한다. 두 경로 모두 Codex와 Node의 해시와 판본을 확인한다. 전용 사용자 경로 `~/.bmkit-lab/active`만 바꾼다. 시스템 서비스·사용자 셸·SSH 구성과 인증 자료는 수정하지 않는다.
 - 변경 전 전용 디렉터리를 [잠그고](https://docs.python.org/3.12/library/fcntl.html#fcntl.flock) 작업 접수 표식이 없고 작업 목록이 비었는지 확인한다. 복원본과 대상 도구 검사가 끝나면 큐·활성 링크·확정 기록을 다시 확인한다. 도중에 미완료 기록이 생기면 보존하고 중단한다. 작업을 넣는 쪽도 같은 잠금 규칙을 지켜야 한다. 이 시험용 목록은 실제 큐 소진을 입증하지 않는다. 이전 경로의 바이트를 검증하고 유지한다. 활성·직전 경로를 담은 변경 전후 기록을 동기화한 뒤 활성 링크를 원자적으로 바꾼다.
 - 기존 SSH를 유지하면서 **새 SSH와 SFTP**로 게스트·목표·판본·전송을 재확인한다. 이후에도 복원본과 새 도구, 작업 상태, 원래 기록을 검증한다. 반복 적용은 새 백업을 만들지 않는다. 정상 전환은 직전 활성 경로까지 정확해야 성공이다. `rollback`은 기록과 실물이 모두 남은 이전 도구만 선택한다.
-- 새 연결 검증 실패·연결 유실·부분 응답이면 확정 전 상태로 복구한다. 응답은 한 줄 단위로 [select](https://docs.python.org/3.12/library/select.html#select.select)와 [os.read](https://docs.python.org/3.12/library/os.html#os.read)를 사용한다. 조각마다 [단조 시계](https://docs.python.org/3.12/library/time.html#time.monotonic)의 남은 240초 기한을 적용한다. 첫 바이트로 기한을 갱신하지 않는다. 이 한도는 전체 작업 시간을 뜻하지 않는다.
+- 새 연결 검증 실패·연결 유실·부분 응답이면 확정 전 상태로 복구한다. 요청과 응답의 [중복 필드](https://docs.python.org/3.12/library/json.html#repeated-names-within-an-object)를 거부하고 미완료 신호에는 불리언 `true`만 허용한다. 응답은 한 줄 단위로 [select](https://docs.python.org/3.12/library/select.html#select.select)와 [os.read](https://docs.python.org/3.12/library/os.html#os.read)를 사용한다. 조각마다 [단조 시계](https://docs.python.org/3.12/library/time.html#time.monotonic)의 남은 240초 기한을 적용한다. 첫 바이트로 기한을 갱신하지 않는다. 이 한도는 전체 작업 시간을 뜻하지 않는다.
 - 응답 유실 시 실제 확정 여부가 불명확할 수 있다. 작업 접수를 멈춘 채 `plan`으로 다시 확인한다. 미완료 기록이 있다면 `rollback`이 확정된 상태와 미완료 기록, 실제 도구를 대조해 복구한다. 판본 불일치나 손상이 있으면 기록을 지우거나 임의로 전환하지 않는다. 정상 복원 뒤에도 `doctor`로 다시 확인한다.
 
 ### 이전 UEFI 실험과 재검사
