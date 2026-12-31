@@ -243,10 +243,80 @@ class Recovery(unittest.TestCase):
                 self.recovery.check_access([], "node02", "f"*64, "installed")
             transfer.assert_not_called()
 
+    def test_new_run_preserves_previous_directories_and_rejects_name_collisions(self):
+        import secrets
+        r = self.recovery
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "run-install"
+            source.mkdir()
+            for name in ("run-recovery", "reconnect-1", "reconnect-2", "reconnect-3"):
+                (root / name).mkdir()
+                (root / name / "preserved").write_bytes(b"saved")
+            old = {p: p.read_bytes() for p in root.glob("*/preserved")}
+            with (source / "blank.raw").open("xb") as f:
+                f.truncate(self.target["size"])
+            code, variables = list(r.FIRMWARE)
+            (source / code).write_bytes(b"code")
+            (source / variables).write_bytes(b"vars")
+            pins = {code: (4, hashlib.sha256(b"code").hexdigest()), variables: (4, "")}
+            with (patch.object(r, "load", return_value=[{}, {}]), patch.object(r, "compare"),
+                  patch.object(r, "FIRMWARE", pins), patch.object(r, "copy_installed") as clone,
+                  patch.object(secrets, "token_hex", return_value="a"*16)):
+                dest = r.clone(root, "b"*64)
+                self.assertEqual(dest, root / ("run-recovery-" + "a"*16))
+                clone.assert_called_once_with(root, dest, "b"*64, guard=r.resources)
+                for name in pins:
+                    self.assertEqual((source/name).read_bytes(), (dest/name).read_bytes())
+                    self.assertFalse((source/name).samefile(dest/name))
+                with self.assertRaises(FileExistsError):
+                    r.clone(root, "b"*64)
+                clone.assert_called_once()
+            self.assertEqual({p: p.read_bytes() for p in root.glob("*/preserved")}, old)
+
+    def test_firmware_target_is_exclusive_even_when_a_link_appears_after_copy(self):
+        r = self.recovery
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "run-install"
+            source.mkdir()
+            with (source / "blank.raw").open("xb") as f:
+                f.truncate(self.target["size"])
+            code, variables = list(r.FIRMWARE)
+            (source / code).write_bytes(b"code")
+            (source / variables).write_bytes(b"vars")
+            pins = {code: (4, hashlib.sha256(b"code").hexdigest()), variables: (4, "")}
+            keep = root / "untouched"
+            keep.write_bytes(b"keep")
+
+            def insert(_, destination, *args, **kwargs):
+                (destination / code).symlink_to(keep)
+
+            with patch.object(r, "load", return_value=[{}, {}]), patch.object(r, "compare"), \
+                 patch.object(r, "FIRMWARE", pins), patch.object(r, "copy_installed", side_effect=insert), \
+                 self.assertRaises((Invalid, FileExistsError)):
+                r.clone(root, "b"*64)
+            self.assertEqual(keep.read_bytes(), b"keep")
+
+    def test_previous_or_outside_recovery_folder_is_never_a_write_target(self):
+        r = self.recovery
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            trial = root / "trial"
+            trial.mkdir()
+            for name in ("run-recovery", "run-recovery-ABCD", "run-recovery-" + "a"*17,
+                         "run-recovery-" + "g"*16, "../run-recovery-" + "a"*16):
+                with self.subTest(name=name):
+                    dst = (trial / name).resolve()
+                    dst.mkdir()
+                    with self.assertRaisesRegex(Invalid, "REUSE"):
+                        r.copy_installed(trial, dst, "b"*64)
+                    self.assertEqual(list(dst.iterdir()), [])
+
     def test_restart_never_chooses_a_different_installation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            dst = root / "run-recovery"
+            dst = root / ("run-recovery-" + "f"*16)
             dst.mkdir()
             with self.assertRaisesRegex(Invalid, "REUSE"):
                 self.recovery.copy_installed(root, dst, "b"*64, installed=root / "other")
@@ -280,7 +350,7 @@ class Recovery(unittest.TestCase):
             with self.subTest(replace=replace), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp).resolve()
                 self.prior(root)
-                folder = root / "run-recovery"
+                folder = root / ("run-recovery-" + "a"*16)
                 folder.mkdir()
                 copies = [1]
                 calls = []
@@ -345,6 +415,8 @@ class Recovery(unittest.TestCase):
                         continue
                     r.run(root, "node02", "noble-r9700-v1", "f"*64)
                     self.assertEqual(sftp.call_count, 3)
+                    self.assertEqual(sorted(p.name for p in root.glob("reconnect-*")),
+                                     ["reconnect-" + "a"*16 + f"-{i}" for i in (1, 2, 3)])
                     self.assertEqual(calls, ["cont", "system_powerdown", "quit"] * 3)
                     outputs = [json.loads(row) for row in output.getvalue().splitlines()]
                     self.assertEqual([row["cycle"] for row in outputs], [1, 2, 3])

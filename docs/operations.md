@@ -95,7 +95,7 @@ PYTHONPATH=tests python3 -B -m unittest -v test_ops_flow test_ops test_managed
 
 ## 설치 매체 없는 재부팅
 
-첫 설치와 운영 검사를 끝내고 [가상 종료 절차](lab.md)에 따라 `bmkit.labcheck --poweroff`와 실행기 종료를 모두 확인한다. 별도 실험 폴더에 새로 설치한 **자체 원본**에 한정한다. 이미 재부팅한 실험의 `run-recovery`와 전용 연결 기록은 유지하고 다시 쓰지 않는다.
+첫 설치와 운영 검사를 끝내고 [가상 종료 절차](lab.md)에 따라 `bmkit.labcheck --poweroff`와 실행기 종료를 모두 확인한다. 같은 전용 폴더에서 설치와 종료를 검증한 **자체 원본**에 한정한다. 실행마다 `run-recovery-<식별자>`와 `reconnect-<식별자>-<회차>`를 새로 만든다. 이전 `run-recovery` 및 전용 접속 기록은 그대로 둔다. 이름이 충돌하거나 복제가 중단되면 그 사본을 재사용하지 않는다.
 
 ```sh
 python3 -B -m bmkit.recovery "$@" --runtime installed

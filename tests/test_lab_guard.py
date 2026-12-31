@@ -532,7 +532,7 @@ class Launch(unittest.TestCase):
                 self.lab.copy_installed(root, destination, digest)
             copied = destination / "blank.raw"
             # 재부팅 사본에서만 호출자가 추가한 메모리와 쓰기 여유도 앞뒤로 강제한다.
-            replica = root / "run-recovery"
+            replica = root / ("run-recovery-" + "a"*16)
             replica.mkdir()
             phases = []
             def extra(path):

@@ -353,6 +353,10 @@ def installed_source(installed, root, case, record, node, release, sha256):
     return source
 
 
+def recovery_folder(folder):
+    return re.fullmatch(r"run-recovery-[0-9a-f]{16}", folder.name) is not None
+
+
 def copy_installed(root, destination, digest, *, installed=None, guard=None):
     # 종료 후 기록과 다시 맞춘 설치본의 별도 사본만 쓴다. 허가용 created 표식은 만들지 않는다.
     folder = (installed or root) / "run-install"
@@ -360,7 +364,8 @@ def copy_installed(root, destination, digest, *, installed=None, guard=None):
     disk = destination / "blank.raw"
     require(folder.resolve() == folder and destination.resolve() == destination and
             (destination == root / "run-reuse" or
-             (installed is None and destination == root / "run-recovery"))
+             (installed is None and destination.parent == root and recovery_folder(destination)
+              and not any(destination.iterdir()) and destination.stat().st_dev == folder.stat().st_dev))
             and not disk.exists() and not disk.is_symlink(),
             "REUSE")
     for name in ("spent", "install.log", "install.comparison.json"):

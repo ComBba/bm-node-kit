@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import stat
@@ -14,7 +15,8 @@ import sys
 import time
 
 from .doctor import KST, guest_identity
-from .lab import FIRMWARE, check_space, confirm_metadata, copy_installed, preflight, qemu
+from .lab import (FIRMWARE, check_space, confirm_metadata, copy_installed, preflight,
+                  qemu, recovery_folder)
 from .labcheck import (authenticate, client_identity, recorded_port, roundtrip, serial_id,
                        session, verified_host_record)
 from .labguard import expected
@@ -107,21 +109,28 @@ def clone(root, manifest):
     vars_info = (source / "OVMF_VARS_4M.ms.fd").lstat()
     require(stat.S_ISREG(vars_info.st_mode) and vars_info.st_nlink == 1
             and vars_info.st_size == FIRMWARE["OVMF_VARS_4M.ms.fd"][0], "FIRMWARE")
-    folder = root / "run-recovery"
+    folder = root / ("run-recovery-" + secrets.token_hex(8))
     folder.mkdir(mode=0o700)
+    original = folder.lstat()
     copy_installed(root, folder, manifest, guard=resources)
-    for name in FIRMWARE:
-        shutil.copyfile(source / name, folder / name)
+    for name, (size, _) in FIRMWARE.items():
+        data = evidence(source / name, size)
+        require(len(data) == size and os.path.samestat(original, folder.lstat()), "FIRMWARE")
+        with (folder / name).open("xb") as out:
+            out.write(data)
     return folder
 
 
 def copy_identity(folder):
     # 부팅하면서 디스크의 내용과 펌웨어 변수는 달라진다. 파일 자체의 교체는 허용하지 않는다.
-    require(folder.name == "run-recovery" and folder.resolve() == folder and folder.is_dir(),
-            "RECOVERY")
+    # 기존 고정 이름은 이전 측정 자료를 읽을 때에만 쓴다.
+    require((folder.name == "run-recovery" or recovery_folder(folder))
+            and folder.resolve() == folder and folder.is_dir(), "RECOVERY")
     members = {"blank.raw": 32*1024**3}
     members.update({name: size for name, (size, _) in FIRMWARE.items()})
     directory = folder.lstat()
+    require(directory.st_uid == os.geteuid() and folder.parent.stat().st_dev == directory.st_dev,
+            "RECOVERY")
     result = [(directory.st_dev, directory.st_ino)]
     for name, size in members.items():
         info = (folder / name).lstat()
@@ -132,7 +141,9 @@ def copy_identity(folder):
 
 
 def boot(folder, target, fingerprint, cycle, manifest, runtime, identity):
-    access = folder.parent / f"reconnect-{cycle}"
+    require(recovery_folder(folder) and type(cycle) is int and 1 <= cycle <= 3, "CYCLE")
+    suffix = folder.name.removeprefix("run-recovery-")
+    access = folder.parent / f"reconnect-{suffix}-{cycle}"
     access.mkdir(mode=0o700)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
