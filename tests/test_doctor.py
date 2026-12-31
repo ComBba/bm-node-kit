@@ -35,7 +35,7 @@ class Doctor(unittest.TestCase):
             self.assertIsNone(report["checks"][key]["last_ok_kst"])
 
     def test_failures_are_distinct_and_preserve_previous_success(self):
-        for name in ("vpn_service", "home_exec", "orca_runtime", "forwarding", "codex", "sftp"):
+        for name in ("vpn_service", "home_exec", "node_mirror", "forwarding", "codex", "sftp"):
             with self.subTest(name=name):
                 previous = "2026-12-30T12:00:00+09:00"
                 report, code = self.ops.report(self.node, self.success | {name: False},
@@ -86,7 +86,7 @@ class Doctor(unittest.TestCase):
             values = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "0"*64)
         self.assertFalse(values["sftp"])
         self.assertTrue(values["vpn_service"])
-        self.assertTrue(values["orca_runtime"])
+        self.assertTrue(values["node_mirror"])
         self.assertTrue(values["codex"])
         self.assertNotIn("private", json.dumps(values))
 
@@ -153,3 +153,76 @@ class Doctor(unittest.TestCase):
             self.assertNotIn("-D", args)
             invoke.return_value = CompletedProcess([], 0, b"untrusted")
             self.assertFalse(self.ops.forwarding([]))
+
+    def test_mirror_never_asserts_orca_client_or_physical_transport(self):
+        checks = self.ops.report(self.node, self.success, {}, self.now)[0]["checks"]
+        self.assertEqual(checks["node_mirror"]["status"], "PASS")
+        for name in ("orca_runtime", "orca_terminal", "vpn_transport", "queue"):
+            with self.subTest(name=name):
+                self.assertEqual(checks[name]["status"], "BLOCKED")
+                self.assertIsNone(checks[name]["last_ok_kst"])
+
+    def test_legacy_mirror_time_does_not_become_an_orca_connection(self):
+        path = self.folder / "last-good.json"
+        for names in (["orca_runtime"], ["node_mirror"], ["orca_runtime", "node_mirror"]):
+            path.write_text(json.dumps({"manifest": self.manifest,
+                                        "success": dict.fromkeys(names, self.now)}))
+            original = path.read_bytes()
+            if len(names) == 2:
+                with self.assertRaises(Invalid):
+                    self.ops.history(path, self.manifest)
+            else:
+                self.assertEqual(self.ops.history(path, self.manifest), {"node_mirror": self.now})
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_rejects_impossible_order_and_future_history(self):
+        for facts in ({"host_id": False, "fresh_ssh": True}, {"host_id": True, "sftp": True},
+                      self.success | {"fresh_ssh": False}, self.success | {"codex": None}):
+            with self.subTest(facts=facts), self.assertRaises(Invalid):
+                self.ops.report(self.node, facts, {}, self.now)
+        with self.assertRaises(Invalid):
+            self.ops.report(self.node, self.success, {"sftp": "2027-01-01T00:00:00+09:00"}, self.now)
+
+    def test_workspace_check_only_reads_an_owned_real_directory(self):
+        import os
+        import shlex
+        work = self.folder / "bm-setup"
+        def run():
+            args = shlex.split(self.ops.WORKDIR)
+            self.assertEqual(args[:2], ["python3", "-IB"])
+            p = subprocess.run([sys.executable, *args[1:]], capture_output=True, text=True,
+                               env={"HOME": str(self.folder)}, check=True)
+            self.assertEqual(p.stderr, "")
+            return p.stdout.strip()
+
+        self.assertEqual(run(), "MISSING")
+        self.assertFalse(work.exists())
+        with tempfile.TemporaryDirectory() as other:
+            work.symlink_to(other, target_is_directory=True)
+            self.assertEqual(run(), "UNSAFE")
+            work.unlink()
+        work.write_text("untouched")
+        self.assertEqual(run(), "UNSAFE")
+        self.assertEqual(work.read_text(), "untouched")
+        work.unlink()
+        work.mkdir(mode=0o700)
+        self.assertEqual(run(), "OK")
+        self.assertEqual(list(work.iterdir()), [])
+        self.assertEqual(work.stat().st_uid, os.getuid())
+
+    def test_workspace_absence_blocks_only_that_check(self):
+        for answer, expected, code in (("MISSING", "BLOCKED", 3), ("UNSAFE", "FAIL", 1),
+                                       ("OK", "PASS", 3), ("other", "FAIL", 1)):
+            def execute(config, cmd):
+                if cmd == self.ops.WORKDIR:
+                    return answer
+                return "NeedsLogin" if "tailscale status" in cmd else "OK"
+            with self.subTest(answer=answer), patch.object(self.ops, "connect", return_value=[]), \
+                 patch.object(self.ops, "session", side_effect=execute), \
+                 patch.object(self.ops, "roundtrip", return_value=None), \
+                 patch.object(self.ops, "forwarding", return_value=True):
+                facts = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "a"*64)
+                report, actual = self.ops.report(self.node, facts, {}, self.now)
+                self.assertEqual(report["checks"]["workdir"]["status"], expected)
+                self.assertEqual(report["checks"]["codex"]["status"], "PASS")
+                self.assertEqual(actual, code)

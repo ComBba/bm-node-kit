@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 
@@ -23,16 +24,38 @@ PROBES = {
     "sftp": "CHECK_SUBSYSTEM",
     "home_exec": "CHECK_HOME",
     "forwarding": "CHECK_FORWARDING",
-    "orca_runtime": "VERIFY_MIRROR",
+    "workdir": "CHECK_WORKDIR",
+    "node_mirror": "VERIFY_MIRROR",
     "codex": "VERIFY_CODEX",
     "vpn_service": "CHECK_TAILSCALED",
     "vpn_unregistered": "CHECK_LAB_STATE",
     "virtual_lan": "CHECK_DHCP",
     "root_disk": "CHECK_MOUNT",
 }
-BLOCKERS = {"physical_lan": "PHYSICAL_REQUIRED", "vpn_registration": "REGISTRATION_REQUIRED",
-            "orca_host": "REGISTRATION_REQUIRED", "codex_login": "ACCOUNT_REQUIRED",
-            "gpu": "PHYSICAL_REQUIRED"}
+BLOCKERS = {
+    "physical_lan": "PHYSICAL_REQUIRED",
+    "vpn_registration": "REGISTRATION_REQUIRED",
+    "vpn_transport": "PRIVATE_ROUTE_REQUIRED",
+    "orca_host": "REGISTRATION_REQUIRED",
+    "orca_runtime": "REMOTE_HOST_REQUIRED",
+    "orca_terminal": "REMOTE_HOST_REQUIRED",
+    "codex_login": "ACCOUNT_REQUIRED",
+    "gpu": "PHYSICAL_REQUIRED",
+    "queue": "WORKER_REQUIRED",
+}
+# 고정 경로에서 메타데이터만 본다. 로그에 경로나 파일 목록을 남기지 않는다.
+WORKDIR = shlex.join(["python3", "-IB", "-c", """import os, stat
+from pathlib import Path
+work = Path.home() / "bm-setup"
+try:
+    info = work.lstat()
+except FileNotFoundError:
+    print("MISSING")
+else:
+    safe = (stat.S_ISDIR(info.st_mode) and work.resolve() == work
+            and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+            and os.access(work, os.R_OK | os.W_OK | os.X_OK))
+    print("OK" if safe else "UNSAFE")"""])
 ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError)
 
 
@@ -45,20 +68,26 @@ def timestamp(value):
 
 def report(node, results, previous, now):
     hardware = expected(node)
-    require(set(results) <= PROBES.keys() and all(type(v) is bool for v in results.values())
-            and set(previous) <= PROBES.keys() and "host_id" in results, "PROBES")
+    timestamp(now)
+    require(set(results) <= PROBES.keys() and "host_id" in results
+            and all(type(v) is bool or (k == "workdir" and v is None) for k, v in results.items())
+            and (results["host_id"] or len(results) == 1)
+            and (results.get("fresh_ssh") or results.keys() <= {"host_id", "fresh_ssh"}), "PROBES")
+    require(set(previous) <= PROBES.keys()
+            and all(timestamp(value) <= now for value in previous.values()), "HISTORY")
     checks = {}
     for key, reason in PROBES.items():
         value = results.get(key)
         status = "NOT_RUN" if value is None else "PASS" if value else "FAIL"
-        last = timestamp(previous[key]) if key in previous else None
+        if key == "workdir" and key in results and value is None:
+            status, reason = "BLOCKED", "PROJECT_REQUIRED"
         checks[key] = {"status": status, "reason": "OK" if value else reason,
-                       "last_ok_kst": timestamp(now) if value else last}
+                       "last_ok_kst": now if value else previous.get(key)}
     for key, reason in BLOCKERS.items():
         checks[key] = {"status": "BLOCKED", "reason": reason, "last_ok_kst": None}
-    passed = set(results) == PROBES.keys() and all(results.values())
+    passed = set(results) == PROBES.keys() and False not in results.values()
     return {"node": node, "release": hardware["release"], "physical": False,
-            "status": "BLOCKED" if passed else "FAIL", "observed_kst": timestamp(now),
+            "status": "BLOCKED" if passed else "FAIL", "observed_kst": now,
             "checks": checks}, 3 if passed else 1
 
 
@@ -67,9 +96,14 @@ def history(path, manifest):
         return {}
     data = load(path, outside=True)
     require(isinstance(data, dict) and set(data) == {"manifest", "success"}
-            and data["manifest"] == manifest and isinstance(data["success"], dict)
-            and set(data["success"]) <= PROBES.keys(), "HISTORY")
-    return {key: timestamp(value) for key, value in data["success"].items()}
+            and data["manifest"] == manifest and isinstance(data["success"], dict), "HISTORY")
+    success = data["success"]
+    # 초기 실험에서 orca_runtime은 Node 보관본만 확인했다.
+    if "orca_runtime" in success:
+        require("node_mirror" not in success, "HISTORY")
+        success["node_mirror"] = success.pop("orca_runtime")
+    require(set(success) <= PROBES.keys(), "HISTORY")
+    return {key: timestamp(value) for key, value in success.items()}
 
 
 def atomic(path, data):
@@ -126,7 +160,7 @@ def commands(release):
         "home_exec": """d=$(mktemp -d "$HOME/.bm-probe.XXXXXXXX") || exit 1
 trap 'rm -f "$d/test"; rmdir "$d"' EXIT
 cp /usr/bin/true "$d/test" && "$d/test" """,
-        "orca_runtime": (f"printf '%s\\n' '{digest}  /opt/bm/kit/{path}' | sha256sum --status -c -"
+        "node_mirror": (f"printf '%s\\n' '{digest}  /opt/bm/kit/{path}' | sha256sum --status -c -"
                          ' && test "$(/opt/bm/node/bin/node --version)" = v24.22.3'),
         "vpn_service": ('test "$(tailscale version | head -1)" = 1.106.6'
                         " && systemctl is-enabled --quiet tailscaled.service"
@@ -152,6 +186,11 @@ def probe(prepared, node, release, sha256):
         return results
     for name, command in commands(release).items():
         results[name] = attempt(lambda: session(config, command + " && echo OK") == "OK")
+    try:
+        work = session(config, WORKDIR)
+        results["workdir"] = None if work == "MISSING" else work == "OK"
+    except ERRORS:
+        results["workdir"] = False
     state = """tailscale status --json | python3 -IB -c 'import json,sys
 print(json.load(sys.stdin)["BackendState"])'"""
     results["vpn_unregistered"] = attempt(lambda: session(config, state) == "NeedsLogin")
