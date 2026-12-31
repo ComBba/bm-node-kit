@@ -45,7 +45,7 @@ BLOCKERS = {
     "gpu": "PHYSICAL_REQUIRED",
     "queue": "WORKER_REQUIRED",
 }
-# 고정 경로에서 메타데이터만 본다. 로그에 경로나 파일 목록을 남기지 않는다.
+# 인수 없이 실행하면 고정 경로의 권한과 공개 파일 내용을 대조하고 상태만 반환한다.
 WORKDIR = shlex.join(["python3", "-IB", "-c", Path(workspace.__file__).read_text(encoding="utf-8")])
 ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError)
 
