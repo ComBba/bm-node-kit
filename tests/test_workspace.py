@@ -3,6 +3,7 @@
 import hashlib
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -97,6 +98,48 @@ class Workspace(unittest.TestCase):
         self.assertEqual(self.install(), "CREATED")
         self.assertEqual(note.read_bytes(), b"keep")
 
+    def test_new_payload_cannot_upgrade_an_existing_release(self):
+        self.install()
+        old = self.project / "bmkit/app.py"
+        before = old.stat()
+        other = w.encode(self.files | {"bmkit/app.py": "print('next')"})
+        with patch.object(w, "DIGEST", hashlib.sha256(other).hexdigest()):
+            with self.assertRaises(ValueError):
+                self.install(other)
+            self.assertEqual(w.status(self.parent), "UNSAFE")
+        self.assertTrue(os.path.samestat(before, old.stat()))
+        self.assertEqual(old.read_text(), self.files["bmkit/app.py"])
+        self.assertEqual(self.install(), "UNCHANGED")
+
+    def test_failure_syncing_published_parent_rechecks_without_replacement(self):
+        sync = w.sync
+
+        def stop(path):
+            if path == self.parent:
+                w.verify(self.project)
+                raise InterruptedError
+            sync(path)
+
+        with patch.object(w, "sync", side_effect=stop), self.assertRaises(InterruptedError):
+            self.install()
+        before = self.project.stat()
+        with patch.object(w, "publish") as publish, patch.object(w, "sync", wraps=sync) as retry:
+            self.assertEqual(self.install(), "UNCHANGED")
+        retry.assert_called_once_with(self.parent)
+        publish.assert_not_called()
+        self.assertTrue(os.path.samestat(before, self.project.stat()))
+
+    def test_existing_file_and_parent_alias_do_not_receive_a_stage(self):
+        alias = self.parent / "alias"
+        alias.symlink_to(self.parent)
+        with self.assertRaises(ValueError):
+            w.install(alias, self.raw)
+        self.project.write_bytes(b"keep")
+        with self.assertRaises((ValueError, OSError)):
+            self.install()
+        self.assertEqual(self.project.read_bytes(), b"keep")
+        self.assertEqual(set(self.parent.iterdir()), {alias, self.project})
+
     def test_missing_parent_is_not_created(self):
         missing = self.parent / "absent"
         self.assertEqual(w.status(missing), "MISSING")
@@ -129,6 +172,41 @@ class Controller(unittest.TestCase):
             with self.assertRaises(ValueError):
                 b.transfer([], "node02", "a"*64, b"data", lambda: None)
             run.assert_not_called()
+
+    def transfer(self, response, sessions, failure=None):
+        from bmkit import bootstrap as b
+        body = w.encode(dict.fromkeys(w.FILES, "example"))
+        with patch.object(w, "DIGEST", hashlib.sha256(body).hexdigest()), \
+             patch.object(b, "session", side_effect=sessions) as session, \
+             patch.object(b, "roundtrip", side_effect=failure) as sftp, \
+             patch.object(b.subprocess, "run") as run:
+            run.return_value.stdout = response.format(w.REVISION, w.DIGEST).encode()
+            result = b.transfer([], "node02", "a"*64, body, lambda: None)
+            self.assertEqual(run.call_args.kwargs["input"], body)
+            self.assertTrue(run.call_args.kwargs["check"])
+            self.assertEqual([c.args[1] for c in session.call_args_list],
+                             [b.guest_identity("node02")]*2 + [b.WORKDIR])
+            sftp.assert_called_once_with([])
+            return result
+
+    def test_confirmation_needs_new_identity_project_check_and_sftp(self):
+        ok = ["OK"]*3
+        for action in ("CREATED", "UNCHANGED"):
+            response = action + " {} {}"
+            result = self.transfer(response, ok)
+            self.assertEqual(result["action"], action)
+            self.assertTrue(result["fresh_ssh"] and result["sftp"])
+            for replies in (["OK", "wrong", "OK"], ["OK", "OK", "UNSAFE"]):
+                with self.assertRaises(ValueError):
+                    self.transfer(response, replies)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.transfer(response, ok, subprocess.TimeoutExpired("sftp", 1))
+
+    def test_different_or_partial_receipt_is_not_a_confirmation(self):
+        for response in ("CREATED {}", "CREATED other {}", "UNCHANGED {} stale",
+                         "CREATED {} {} extra", "SKIPPED {} {}"):
+            with self.assertRaises(ValueError):
+                self.transfer(response, ["OK"]*3)
 
     def test_cli_refuses_without_lab(self):
         from bmkit import bootstrap as b
