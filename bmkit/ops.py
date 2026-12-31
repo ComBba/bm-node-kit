@@ -1,5 +1,6 @@
 """확인한 일회성 VM에서 전용 명령 경로의 변경만 시도한다."""
 
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -8,7 +9,7 @@ import shlex
 import subprocess
 
 from . import managed
-from .doctor import ERRORS, atomic, guest_identity
+from .doctor import ERRORS, KST, atomic, guest_identity, timestamp
 from .labcheck import DEST, connect, roundtrip, session
 from .labguard import expected
 from .supply import external_root, release_files, NODE
@@ -65,14 +66,15 @@ def verify(config, node, profile, *, guard=None):
         if checked(session, guest_identity(node)) != "OK":
             return False
         if profile is None:
-            check = 'test ! -e "$HOME/.bmkit-lab/active" && test ! -L "$HOME/.bmkit-lab/active"'
+            check = 'test ! -e "$HOME/.bmkit-lab/active" && test ! -L "$HOME/.bmkit-lab/active" && echo OK'
+            expected_output = "OK"
         else:
             require(profile in managed.PROFILES, "PROFILE")
             check = ('d="$HOME/.bmkit-lab/active" && '
                      f'test "$(readlink "$d")" = {profile} && '
-                     'test "$("$d/node" --version)" = v24.22.3 && '
-                     """test "$("$d/codex" --version)" = 'codex-cli 0.180.0'""")
-        if checked(session, check + " && echo OK") != "OK":
+                     '"$d/node" --version && "$d/codex" --version')
+            expected_output = managed.VERSIONS["node"] + "\n" + managed.VERSIONS["codex"]
+        if checked(session, check) != expected_output:
             return False
         checked(roundtrip)
         if guard is not None:
@@ -124,6 +126,35 @@ def remote(config, node, manifest, command, runtime=None, before=None, *, guard=
                     child.wait(timeout=30)
 
 
+def confirmed(action, node, release, state, observed):
+    managed.validate(state)
+    require(action in ("apply", "rollback", "recover")
+            and (action == "recover" or state["current"] in managed.PROFILES)
+            and (action != "rollback" or state["previous"] in managed.PROFILES), "RESULT")
+    return {"action": action, "node": node, "release": release, "state": state,
+            "versions": dict(managed.VERSIONS) if state["current"] else None,
+            "observed_kst": timestamp(observed), "reconnected": True, "sftp": True,
+            "physical": False, "reboot": False}
+
+
+def encode_result(record, result):
+    scope = {key: record[key] for key in ("image", "manifest", "plan")}
+    return json.dumps({**scope, "result": result}, sort_keys=True).encode()
+
+
+def prior_result(path, record, node, release):
+    if not path.exists() and not path.is_symlink():
+        return None
+    raw = evidence(path, 4096)
+    try:
+        saved = json.loads(raw)["result"]
+        prior = confirmed(saved["action"], node, release, saved["state"], saved["observed_kst"])
+    except (ValueError, TypeError, KeyError) as exc:
+        raise Invalid("OPERATION_HISTORY") from exc
+    require(raw == encode_result(record, prior), "OPERATION_HISTORY")
+    return raw
+
+
 def observed_inputs(root):
     folder = root / "run-install"
     return (load(root / "receipt.json", outside=True),
@@ -151,9 +182,26 @@ def operate_locked(command, root, node, release, sha256, runtime):
     config = connect(root, node, release, sha256)
     trusted = evidence(folder / "known_hosts", 4096)
 
+    history = folder / "last-operation.json"
+    updating = command in ("apply", "rollback")
+    previous = prior_result(history, record, node, release) if updating else None
+
     def unchanged():
         require(observed_inputs(root) == inputs and
                 evidence(folder / "known_hosts", 4096) == trusted, "INPUT_CHANGED")
+        if updating:
+            require(prior_result(history, record, node, release) == previous, "HISTORY_CHANGED")
+
+    def finish(action, state):
+        unchanged()
+        now = datetime.now(KST).isoformat(timespec="seconds")
+        result = confirmed(action, node, release, state, now)
+        try:
+            atomic(history, encode_result(record, result))
+        except OSError as exc:
+            # 원격 확정 뒤 기록 실패는 재시도 전에 상태 조회가 필요하다.
+            raise Invalid("RESULT_NOT_RECORDED") from exc
+        return result, 0
 
     unchanged()
     require(session(config, guest_identity(node)) == "OK", "GUEST")
@@ -164,7 +212,7 @@ def operate_locked(command, root, node, release, sha256, runtime):
         require(command == "rollback", "PENDING")
         state = remote(*args, "recover", guard=unchanged)
         require(verify(config, node, state["current"], guard=unchanged), "RECOVERY")
-        return {"action": "recover", "state": state, "physical": False}, 0
+        return finish("recover", state)
     if command == "rollback":
         require(before["previous"] in managed.PROFILES, "NO_BACKUP")
     else:
@@ -190,5 +238,4 @@ def operate_locked(command, root, node, release, sha256, runtime):
     expected_state = before if target == before["current"] else {
         "current": target, "previous": before["current"]}
     require(after == expected_state, "RESULT")
-    return {"action": command, "state": after, "physical": False,
-            "reconnected": True, "reboot": False}, 0
+    return finish(command, after)

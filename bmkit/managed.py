@@ -16,6 +16,7 @@ import tempfile
 
 
 PROFILES = ("installed", "mirror")
+VERSIONS = {"node": "v24.22.3", "codex": "codex-cli 0.180.0"}
 CODEX_BIN = "046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b"
 NODE_BIN = "a7ec1b37e6ff9d187e4198c5b6df9a4eb1c74dd31804fb3bac55cc4ceca1ac01"
 NODE_SIZE = 126891984
@@ -89,9 +90,9 @@ def verify_tools(folder, profile):
         digest(NODE_PATH, NODE_BIN)
     else:
         digest(bin_node, NODE_BIN)
-    for path, version in ((bin_node, b"v24.22.3"), (bin_codex, b"codex-cli 0.180.0")):
+    for path in (bin_node, bin_codex):
         value = subprocess.check_output([path, "--version"], stderr=subprocess.PIPE, timeout=60)
-        check(value.strip() == version, "VERSION")
+        check(value.strip() == VERSIONS[path.name].encode(), "VERSION")
 
 
 def sync_dir(path):

@@ -86,7 +86,7 @@ class Ops(unittest.TestCase):
             self.assertFalse(list(self.root.iterdir()))
 
     def test_new_session_must_validate_target_tool_and_sftp_before_commit(self):
-        with patch.object(self.ops, "session", return_value="OK") as remote, \
+        with patch.object(self.ops, "session", side_effect=["OK", "v24.22.3\ncodex-cli 0.180.0"]) as remote, \
              patch.object(self.ops, "roundtrip") as transfer:
             self.assertTrue(self.ops.verify([], self.node, "mirror"))
             transfer.assert_called_once()
@@ -94,10 +94,11 @@ class Ops(unittest.TestCase):
             command = remote.call_args.args[1]
             for text in (".bmkit-lab/active", "codex", "node", "--version", "mirror"):
                 self.assertIn(text, command)
+            remote.side_effect = None
             remote.return_value = "mismatch"
             self.assertFalse(self.ops.verify([], self.node, "mirror"))
             transfer.assert_called_once()
-            remote.return_value = "OK"
+            remote.side_effect = ["OK", "v24.22.3\ncodex-cli 0.180.0"]
             transfer.side_effect = subprocess.CalledProcessError(1, "sftp")
             self.assertFalse(self.ops.verify([], self.node, "installed"))
 
@@ -220,8 +221,10 @@ class Ops(unittest.TestCase):
             calls = []
 
             def step(name):
-                def check(*_):
+                def check(*args):
                     calls.append(name)
+                    if name == "ssh" and "--version" in args[1]:
+                        return "v24.22.3\ncodex-cli 0.180.0"
                     return "OK"
                 return check
 
@@ -261,7 +264,7 @@ class Ops(unittest.TestCase):
             replies = [{"state": self.before}, {"verify": "mirror"},
                        {"state": {"current": "mirror", "previous": "installed"}}]
             with self.subTest(field=path.name), patch.object(self.ops, "connect", return_value=[]), \
-                 patch.object(self.ops, "session", return_value="OK"), \
+                 patch.object(self.ops, "session", side_effect=["OK", "OK", "v24.22.3\ncodex-cli 0.180.0"]), \
                  patch.object(self.ops, "roundtrip", side_effect=lambda _: path.write_bytes(b"edited")), \
                  patch.object(self.ops, "receive", side_effect=replies), \
                  patch.object(self.ops.subprocess, "Popen", side_effect=[first, second]):
@@ -371,6 +374,131 @@ class Ops(unittest.TestCase):
                 self.assertEqual(b"\nCOMMIT\n" in sent, outcome == "match")
                 self.assertEqual(b"\nRESTORE\n" in sent, outcome == "offline")
                 self.assertEqual(fresh.call_count, int(outcome != "wrong"))
+
+    def test_apply_rollback_and_recovery_record_only_confirmed_versions(self):
+        folder = self.bundle()
+        history = folder / "last-operation.json"
+        args = (self.root, self.node, self.release, self.record["image"])
+        mirror = {"current": "mirror", "previous": "installed"}
+        restored = {"current": "installed", "previous": "mirror"}
+        empty = {"current": None, "previous": None}
+        with patch.object(self.ops, "connect", return_value=[]), \
+             patch.object(self.ops, "session", return_value="OK"), \
+             patch.object(self.ops, "remote") as remote, \
+             patch.object(self.ops, "verify", return_value=True):
+            remote.return_value = self.before
+            self.ops.operation("prepare", *args, "mirror")
+            self.assertFalse(history.exists())
+            for call, action, profile, prior, active in (
+                ("apply", "apply", "mirror", self.before, mirror),
+                ("rollback", "rollback", None, mirror, restored),
+                ("rollback", "recover", None, None, restored),
+                ("rollback", "recover", None, None, empty),
+            ):
+                with self.subTest(action=action, profile=active["current"]):
+                    remote.side_effect = [prior, active]
+                    result, status = self.ops.operation(call, *args, profile)
+                    self.assertEqual(status, 0)
+                    self.assertEqual(result["action"], action)
+                    self.assertEqual(result["state"], active)
+                    versions = {"node": "v24.22.3", "codex": "codex-cli 0.180.0"} if active["current"] else None
+                    self.assertEqual(result["versions"], versions)
+                    self.assertTrue(result["reconnected"] and result["sftp"])
+                    self.assertTrue(result["observed_kst"].endswith("+09:00"))
+                    self.assertEqual((result["node"], result["release"]), (self.node, self.release))
+                    self.assertEqual(json.loads(history.read_bytes()), self.record | {"result": result})
+                    self.assertNotIn(self.record["manifest"], json.dumps(result))
+
+    def test_unknown_or_replaced_history_prevents_changes_and_is_preserved(self):
+        folder = self.bundle()
+        target = folder / "last-operation.json"
+        args = (self.root, self.node, self.release, self.record["image"])
+        self.ops.stage(folder / "proposal.json", self.preview(), self.record)
+        with patch.object(self.ops, "connect", return_value=[]), \
+             patch.object(self.ops, "session", return_value="OK"), \
+             patch.object(self.ops, "remote") as remote:
+            active = {"current": "mirror", "previous": "installed"}
+            remote.side_effect = [self.before, active]
+            self.ops.operation("apply", *args, "mirror")
+            self.assertTrue(target.exists())
+            good = json.loads(target.read_bytes())
+            prior = good["result"]
+            for changed in ({"unrelated": True}, good | {"manifest": "d"*64},
+                            good | {"result": prior | {"versions": {"node": "other"}}},
+                            good | {"result": prior | {"sftp": False}},
+                            good | {"result": prior | {"observed_kst": "yesterday"}}):
+                target.write_text(json.dumps(changed, sort_keys=True))
+                with self.subTest(fields=sorted(changed)):
+                    remote.reset_mock()
+                    remote.side_effect = [active, {"current": "installed", "previous": "mirror"}]
+                    with self.assertRaises((ValueError, KeyError)):
+                        self.ops.operation("rollback", *args, None)
+                    self.assertTrue(all(c.args[3] == "plan" for c in remote.call_args_list))
+                    self.assertEqual(json.loads(target.read_bytes()), changed)
+
+    def test_local_write_error_after_ack_requires_a_fresh_plan_without_an_auto_retry(self):
+        folder = self.bundle()
+        path = folder / "last-operation.json"
+        args = (self.root, self.node, self.release, self.record["image"])
+        self.ops.stage(folder / "proposal.json", self.preview(), self.record)
+        active = {"current": "mirror", "previous": "installed"}
+        with patch.object(self.ops, "connect", return_value=[]), \
+             patch.object(self.ops, "session", return_value="OK"), \
+             patch.object(self.ops, "remote", side_effect=[self.before, active, active]) as remote, \
+             patch.object(self.ops, "atomic", side_effect=OSError("synthetic full disk")):
+            with self.assertRaisesRegex(Invalid, "RESULT_NOT_RECORDED"):
+                self.ops.operation("apply", *args, "mirror")
+            self.assertFalse(path.exists())
+            current, code = self.ops.operation("plan", *args, "mirror")
+            self.assertEqual((current["current"], current["changes"], code), ("mirror", [], 0))
+            self.assertEqual([c.args[3] for c in remote.call_args_list], ["plan", "apply", "plan"])
+
+    def test_history_changed_while_applying_survives_acknowledgement(self):
+        folder = self.bundle()
+        path = folder / "last-operation.json"
+        args = (self.root, self.node, self.release, self.record["image"])
+        self.ops.stage(folder / "proposal.json", self.preview(), self.record)
+
+        def remote(*args, **kwargs):
+            if args[3] == "plan":
+                return self.before
+            path.write_bytes(b"foreign")
+            return {"current": "mirror", "previous": "installed"}
+
+        with patch.object(self.ops, "connect", return_value=[]), \
+             patch.object(self.ops, "session", return_value="OK"), \
+             patch.object(self.ops, "remote", side_effect=remote), self.assertRaises(Invalid):
+            self.ops.operation("apply", *args, "mirror")
+        self.assertEqual(path.read_bytes(), b"foreign")
+
+    def test_failed_recovery_or_unexpected_result_cannot_replace_last_success(self):
+        folder = self.bundle()
+        path = folder / "last-operation.json"
+        args = (self.root, self.node, self.release, self.record["image"])
+        self.ops.stage(folder / "proposal.json", self.preview(), self.record)
+        active = {"current": "mirror", "previous": "installed"}
+        with patch.object(self.ops, "connect", return_value=[]), \
+             patch.object(self.ops, "session", return_value="OK"), \
+             patch.object(self.ops, "remote") as remote, \
+             patch.object(self.ops, "verify", return_value=False):
+            remote.side_effect = [self.before, active]
+            self.ops.operation("apply", *args, "mirror")
+            self.assertTrue(path.exists())
+            previous = path.read_bytes()
+            for start in (active, None):
+                remote.side_effect = [start, self.before]
+                with self.assertRaises(Invalid):
+                    self.ops.operation("rollback", *args, None)
+                self.assertEqual(path.read_bytes(), previous)
+
+    def test_version_check_rejects_unconfirmed_or_unexpected_output(self):
+        for response in ("OK", "v24.22.3\ncodex-cli 0.180.1", "v24.22.4\ncodex-cli 0.180.0",
+                         "v24.22.3\ncodex-cli 0.180.0\nunexpected"):
+            with self.subTest(response=response), \
+                 patch.object(self.ops, "session", side_effect=["OK", response]), \
+                 patch.object(self.ops, "roundtrip") as transfer:
+                self.assertFalse(self.ops.verify([], self.node, "installed"))
+                transfer.assert_not_called()
 
     def test_completion_requires_both_expected_target_and_retained_backup(self):
         self.bundle()
