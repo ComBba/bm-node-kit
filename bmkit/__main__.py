@@ -7,12 +7,25 @@ import sys
 
 from .decision import simulate
 from .plan import NODES, identities, plans
-from .validation import Invalid, read
+from .validation import Invalid, read, require
+
+
+class RemoteError(Exception):
+    """원격 명령에서 식별한 고정 진단 코드."""
 
 
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         raise Invalid("ARGUMENTS")
+
+
+def lab_options(parser, *, optional=False, runtime=False):
+    parser.add_argument("--lab", action="store_true", required=not optional)
+    parser.add_argument("--prepared", type=Path, required=not optional)
+    parser.add_argument("--release", required=not optional)
+    parser.add_argument("--sha256", required=not optional)
+    if runtime:
+        parser.add_argument("--runtime", choices=("installed", "mirror"), required=not optional)
 
 
 def execute():
@@ -23,31 +36,46 @@ def execute():
         if command in ("plan", "simulate"):
             p.add_argument("--node", choices=NODES, required=command == "simulate")
             p.add_argument("--local", required=command == "simulate")
+        if command == "plan":
+            lab_options(p, optional=True, runtime=True)
         if command == "simulate":
             p.add_argument("--facts", required=True)
     build = sub.add_parser("prepare", allow_abbrev=False)
-    build.add_argument("--lab", action="store_true", required=True)
+    lab_options(build, optional=True, runtime=True)
     build.add_argument("--node", required=True, choices=NODES)
-    build.add_argument("--release", required=True)
-    build.add_argument("--cache", required=True, type=Path)
+    build.add_argument("--cache", type=Path)
     build.add_argument("--fallback", type=Path)
-    build.add_argument("--output", required=True, type=Path)
-    build.add_argument("--cosign", default="cosign")
-    health = sub.add_parser("doctor", allow_abbrev=False)
-    health.add_argument("--lab", action="store_true", required=True)
-    health.add_argument("--prepared", type=Path, required=True)
-    health.add_argument("--node", required=True, choices=NODES)
-    health.add_argument("--release", required=True)
-    health.add_argument("--sha256", required=True)
+    build.add_argument("--output", type=Path)
+    build.add_argument("--cosign")
+    for command in ("doctor", "apply", "rollback"):
+        action = sub.add_parser(command, allow_abbrev=False)
+        action.add_argument("--node", choices=NODES, required=True)
+        lab_options(action, runtime=command == "apply")
     args = parser.parse_args()
     if args.command == "doctor":
         from .doctor import doctor
         return doctor(args.prepared, args.node, args.release, args.sha256)
-    if args.command == "prepare":
+    if args.command == "prepare" and not args.prepared:
         from .prepare import prepare
-        options = vars(args)
-        del options["command"]
-        return prepare(**options), 0
+        require(args.lab and args.release and args.cache and args.output
+                and not args.runtime and not args.sha256, "ARGUMENTS")
+        return prepare(args.node, args.release, args.cache, args.fallback, args.output,
+                       args.cosign or "cosign", args.lab), 0
+    if args.command in ("prepare", "apply", "rollback") or (
+            args.command == "plan" and any(v is not None for v in
+            (args.prepared, args.runtime, args.release, args.sha256))) or (
+            args.command == "plan" and args.lab):
+        from .ops import operation
+        require(args.lab and args.prepared and args.node and args.release and args.sha256
+                and (args.command == "rollback" or args.runtime)
+                and all(getattr(args, key, None) is None
+                        for key in ("local", "cache", "fallback", "output", "cosign")), "ARGUMENTS")
+        try:
+            return operation(args.command, args.prepared, args.node, args.release,
+                             args.sha256, getattr(args, "runtime", None))
+        except (subprocess.SubprocessError, TimeoutError, ConnectionError) as exc:
+            from .doctor import connection_error
+            raise RemoteError(connection_error(exc) or "SSH_OPERATION") from exc
     local = identities(args.local) if getattr(args, "local", None) is not None else None
     rows = plans(local)
     if args.command == "diff":
@@ -69,6 +97,9 @@ def main():
         value, code = execute()
     except Invalid as exc:
         print(f"입력 거부 [{exc}]", file=sys.stderr)
+        return 2
+    except RemoteError as exc:
+        print(f"원격 작업 중단 [{exc}]", file=sys.stderr)
         return 2
     except subprocess.SubprocessError:
         print("준비 중단 [BUILDER]", file=sys.stderr)

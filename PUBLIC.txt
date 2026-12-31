@@ -15,9 +15,11 @@ bmkit/lab.py
 bmkit/labcheck.py
 bmkit/labguard.py
 bmkit/labreport.py
+bmkit/managed.py
 bmkit/monitor.py
 bmkit/nvme.py
 bmkit/offline.py
+bmkit/ops.py
 bmkit/plan.py
 bmkit/prepare.py
 bmkit/supply.py
@@ -61,7 +63,10 @@ tests/test_lab_monitor.py
 tests/test_lab_paths.py
 tests/test_lab_report.py
 tests/test_lab_trace.py
+tests/test_managed.py
 tests/test_media.py
+tests/test_ops.py
+tests/test_ops_flow.py
 tests/test_plan.py
 tests/test_publish.py
 tests/test_supply.py

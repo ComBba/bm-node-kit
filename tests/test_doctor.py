@@ -416,7 +416,8 @@ class Doctor(unittest.TestCase):
 
     def test_mid_diagnosis_identity_change_stops_all_later_sessions_and_keeps_history(self):
         path = self.preparation()
-        good, _ = self.ops.report(self.node, self.success, {}, self.now)
+        earlier = "2000-01-01T00:00:00+09:00"
+        good, _ = self.ops.report(self.node, self.success, {}, earlier)
         self.ops.save(path, self.manifest, good)
         before = path.read_bytes(), path.stat().st_ino
         stages = ["fresh_ssh", *self.ops.commands("noble-r9700-v1"), "workdir",
@@ -458,6 +459,8 @@ class Doctor(unittest.TestCase):
                 for skipped in stages[index+1:]:
                     self.assertEqual(result["checks"][skipped]["status"], "NOT_RUN")
                 self.assertNotIn("synthetic-private", json.dumps(result))
+                for key in self.ops.PROBES:
+                    self.assertEqual(result["checks"][key]["last_ok_kst"], earlier, key)
                 self.assertEqual((path.read_bytes(), path.stat().st_ino), before)
 
     def test_nonidentity_command_failure_does_not_suppress_independent_probes(self):
@@ -488,3 +491,69 @@ class Doctor(unittest.TestCase):
         for failures in ({"sftp": "private"}, {"fresh_ssh": "NETWORK"}, ["sftp"]):
             with self.subTest(failures=failures), self.assertRaises(Invalid):
                 self.ops.report(self.node, bad, {}, self.now, failures)
+
+    def test_workspace_requires_owner_private_writes_and_full_access(self):
+        import io
+        import os
+        import shlex
+        import stat
+        from types import SimpleNamespace
+
+        # 합성 메타데이터만 바꾼다. 호스트의 소유권·권한을 바꾸거나 관리자 권한에 의존하지 않는다.
+        argv = shlex.split(self.ops.WORKDIR)
+        self.assertEqual(argv[:3], ["python3", "-IB", "-c"])
+        work = self.folder / "bm-setup"
+        work.mkdir()
+        for mode, owner, access, expected in (
+            (0o700, 7, True, "OK"), (0o755, 7, True, "OK"),
+            (0o775, 7, True, "UNSAFE"), (0o757, 7, True, "UNSAFE"),
+            (0o700, 8, True, "UNSAFE"), (0o500, 7, False, "UNSAFE"),
+            (0o600, 7, False, "UNSAFE"), (0o700, 7, False, "UNSAFE"),
+        ):
+            metadata = SimpleNamespace(st_uid=owner, st_mode=stat.S_IFDIR | mode)
+            with (self.subTest(mode=oct(mode), owner=owner, access=access),
+                  patch.object(Path, "home", return_value=self.folder),
+                  patch.object(Path, "lstat", return_value=metadata),
+                  patch.object(os, "geteuid", return_value=7),
+                  patch.object(os, "access", return_value=access) as check,
+                  patch.object(sys, "stdout", new_callable=io.StringIO) as out):
+                exec(argv[3], {})
+                self.assertEqual(out.getvalue().strip(), expected)
+                if owner == 7 and not mode & 0o022:
+                    check.assert_called_once_with(work, os.R_OK | os.W_OK | os.X_OK)
+
+    def test_guest_identity_requires_all_lab_markers_before_success(self):
+        for node, board in (("node01", "LAB-BOARD-01"), ("node02", "LAB-BOARD-02")):
+            with self.subTest(node=node):
+                steps = self.ops.guest_identity(node).split(" && ")
+                self.assertEqual(steps[-1], "echo OK")
+                self.assertCountEqual(steps[:-1], [
+                    f'test "$(hostname)" = {node}', 'test "$(id -un)" = bmlab',
+                    'test "$(cat /sys/class/dmi/id/sys_vendor)" = QEMU',
+                    f'test "$(cat /sys/class/dmi/id/board_name)" = {board}',
+                    "test -c /dev/virtio-ports/org.bmkit.lab",
+                    "systemctl is-active --quiet bm-firstboot.service",
+                ])
+
+    def test_atomic_rejects_shared_history_before_replacement(self):
+        history = self.folder / "last-good.json"
+        history.write_bytes(b"original")
+        alias = self.folder / "another"
+        alias.hardlink_to(history)
+        with self.assertRaisesRegex(Invalid, "OUTPUT"):
+            self.ops.atomic(history, b"replacement")
+        self.assertTrue(history.samefile(alias))
+        self.assertEqual(alias.read_bytes(), b"original")
+
+    def test_linked_run_directory_is_rejected_before_lock_or_connection(self):
+        (self.folder / "receipt.json").write_text(json.dumps({"manifest": self.manifest}))
+        other = self.folder / "other"
+        other.mkdir()
+        (self.folder / "run-install").symlink_to(other, target_is_directory=True)
+        with patch.object(self.ops, "preflight"), patch.object(self.ops, "connect") as connect:
+            with self.assertRaises((Invalid, OSError)) as failure:
+                self.diagnose()
+            self.assertIsInstance(failure.exception, Invalid)
+            self.assertEqual(str(failure.exception), "PROVENANCE")
+            connect.assert_not_called()
+        self.assertEqual(list(other.iterdir()), [])

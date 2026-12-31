@@ -109,3 +109,15 @@ class VpnLab(unittest.TestCase):
                     path.write_text(bad)
                     self.assertNotEqual(run(), 0)
                     path.write_bytes(original)
+
+    def test_restart_success_with_registration_blocked_has_exit_three(self):
+        import io
+        import json
+        import sys
+        report = {"release": "noble-r9700-v1", "restart": "PASS",
+                  "registration": "BLOCKED", "physical": False}
+        args = ["vpnlab", "--lab", "--cache", "synthetic", "--release", report["release"]]
+        with patch.object(sys, "argv", args), patch.object(self.module, "run", return_value=report), \
+             patch.object(sys, "stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(self.module.main(), 3)
+            self.assertEqual(json.loads(out.getvalue()), report)
