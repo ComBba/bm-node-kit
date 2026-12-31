@@ -336,6 +336,16 @@ class Recovery(unittest.TestCase):
                 boot.assert_called_once()
                 self.assertEqual(identity.call_count, 3)
 
+    def test_qemu_lifetime_is_bound_to_the_recovery_runner(self):
+        for cycle in (1, 2, 3):
+            with self.subTest(cycle=cycle):
+                args = self.recovery.command(self.target, 23456, cycle)
+                self.assertEqual(args.count("-run-with"), 1)
+                self.assertEqual(args[args.index("-run-with")+1], "exit-with-parent=on")
+                self.assertNotIn("-daemonize", args)
+        installer = self.recovery.qemu(self.target, "/tmp/gate.sock", "install", 23456)
+        self.assertNotIn("-run-with", installer)
+
     def test_disk_only_boot_has_no_install_media_or_grant_channel(self):
         for cycle in (1, 2, 3):
             cmd = self.recovery.command(self.target, 23456, cycle)
@@ -567,6 +577,8 @@ class Recovery(unittest.TestCase):
 
                 def start(args, **kwargs):
                     self.assertNotIn("lab.iso", " ".join(args))
+                    self.assertEqual(args.count("-run-with"), 1)
+                    self.assertEqual(args[args.index("-run-with")+1], "exit-with-parent=on")
                     log = args[args.index("-serial")+1].removeprefix("file:")
                     if replace == "serial" and log == "restart-2.log":
                         path = folder / log

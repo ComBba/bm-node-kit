@@ -53,7 +53,8 @@ def resources(folder):
 
 
 def command(target, port, cycle):
-    return qemu(target, None, "install", port, restart=cycle)
+    # 실행기가 SIGKILL을 받으면 finally가 실행되지 않는다. 부모 종료는 QEMU도 감지해야 한다.
+    return qemu(target, None, "install", port, restart=cycle) + ["-run-with", "exit-with-parent=on"]
 
 
 def confirm(log, fingerprint):
