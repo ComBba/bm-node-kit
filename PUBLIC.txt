@@ -10,6 +10,7 @@ bmkit/__main__.py
 bmkit/acquire.py
 bmkit/decision.py
 bmkit/disposable.py
+bmkit/doctor.py
 bmkit/lab.py
 bmkit/labcheck.py
 bmkit/labguard.py
@@ -21,6 +22,7 @@ bmkit/plan.py
 bmkit/prepare.py
 bmkit/supply.py
 bmkit/validation.py
+bmkit/vpnlab.py
 builder/bm-firstboot.service
 builder/firstboot.sh
 builder/late.sh
@@ -28,6 +30,7 @@ builder/offline.sh
 defaults/common.json
 docs/assembly.md
 docs/lab.md
+docs/operations.md
 docs/publish.md
 docs/roadmap.md
 docs/supply.md
@@ -51,6 +54,7 @@ templates/local.example.json
 tests/test_cache.py
 tests/test_decisions.py
 tests/test_disposable.py
+tests/test_doctor.py
 tests/test_lab_check.py
 tests/test_lab_guard.py
 tests/test_lab_monitor.py
@@ -61,4 +65,5 @@ tests/test_media.py
 tests/test_plan.py
 tests/test_publish.py
 tests/test_supply.py
+tests/test_vpn_lab.py
 tools/public.py

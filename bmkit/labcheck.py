@@ -28,6 +28,16 @@ def serial_id(log):
     return matches[0].decode("ascii")
 
 
+def trust_file(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and info.st_uid == os.getuid(), "HOST_FILE")
+    return True
+
+
 def trust(folder, port, data, expected):
     # 일부 OpenSSH는 서버 주석도 표준 출력으로 보낸다. 키 한 줄만 신뢰 파일에 남긴다.
     lines = [line for line in data.splitlines() if not line.startswith(b"# ")]
@@ -43,9 +53,8 @@ def trust(folder, port, data, expected):
     digest = base64.b64encode(hashlib.sha256(public).digest()).decode().rstrip("=")
     require(expected == "SHA256:" + digest, "HOST_ID")
     path = folder / "known_hosts"
-    if path.exists():
-        require(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1
-                and path.read_bytes() == data, "HOST_CHANGED")
+    if trust_file(path):
+        require(evidence(path, 4096) == data, "HOST_CHANGED")
     else:
         with path.open("xb") as file:
             file.write(data)
@@ -54,12 +63,14 @@ def trust(folder, port, data, expected):
 def options(folder, port):
     require(type(port) is int and 1024 <= port <= 65535, "PORT")
     require(folder.is_absolute() and not re.search(r'[\x00-\x1f\x7f"\\%$]', str(folder)), "SSH_PATH")
-    settings = ["BatchMode=yes", "StrictHostKeyChecking=yes", "ControlMaster=no",
+    # -i는 파일이 없어지면 무시되어 기본 키 경로가 다시 선택될 수 있다.
+    settings = ['IdentityFile="' + str(folder.parent / "lab-key") + '"',
+                "BatchMode=yes", "StrictHostKeyChecking=yes", "ControlMaster=no",
                 "ControlPath=none", "IdentityAgent=none", "ForwardAgent=no", "IdentitiesOnly=yes",
                 "PreferredAuthentications=publickey", "ConnectTimeout=10", "UpdateHostKeys=no",
                 "GlobalKnownHostsFile=/dev/null", 'UserKnownHostsFile="' + str(folder / "known_hosts") + '"',
                 "HostKeyAlgorithms=ssh-ed25519", f"Port={port}"]
-    return ["-F", "/dev/null", "-i", str(folder.parent / "lab-key"),
+    return ["-F", "/dev/null",
             *(word for option in settings for word in ("-o", option))]
 
 
@@ -125,6 +136,7 @@ def connect(prepared, node, release, sha256):
 
 def authenticate(folder, port, fingerprint):
     config = options(folder, port)
+    trust_file(folder / "known_hosts")
     key = subprocess.run(["ssh-keyscan", "-T", "10", "-p", str(port), "-t", "ed25519", HOST],
                          capture_output=True, check=True, timeout=20)
     trust(folder, port, key.stdout, fingerprint)
