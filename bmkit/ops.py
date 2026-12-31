@@ -269,15 +269,21 @@ def operate_locked(command, root, node, release, sha256, runtime):
     elif recheck is not None:
         if command == "plan":
             plan = preview(node, release, record, before, runtime)
-            return {**plan, "recovery_check_required": True}, 0
+            return {**plan, "recovery_check_required": True,
+                    "recovery": "plan의 확정 경로와 doctor의 새 접속을 먼저 대조한다. "
+                                "재확인 요청이 남아 있으면 rollback은 판본을 바꾸지 않고 확인만 한다."}, 0
         require(command == "rollback", "RECOVERY")
         require(recheck == "requested" or before == recheck, "RECOVERY_CHANGED")
         state = before
+        if recheck == "requested":
+            remember(state)
         if state["current"] is not None:
             checked = remote(*args, "check", state["current"], guard=unchanged)
             require(checked == state, "RECOVERY_CHANGED")
     if recheck is not None:
         require(verify(config, node, state["current"], guard=unchanged), "RECOVERY")
+        # 게스트의 복구 잠금은 새 SSH와 SFTP를 확인하기 전에 풀린다.
+        require(remote(*args, "plan", guard=unchanged) == state, "RECOVERY_CHANGED")
         return finish("recover", state)
     if command == "rollback":
         require(before["previous"] in managed.PROFILES, "NO_BACKUP")

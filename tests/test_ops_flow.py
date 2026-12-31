@@ -302,8 +302,8 @@ class Workflow(unittest.TestCase):
             self.transfer.side_effect = None
             self.assertEqual(self.cli("rollback")["state"]["current"], "mirror")
 
-    def test_lost_recovery_reply_can_only_recheck_the_current_state(self):
-        self.committed_with_journal()
+    def lose_recovery_reply(self):
+        active = self.committed_with_journal()
         previous = self.stamp(self.history)
 
         def lost(*args, **kwargs):
@@ -315,10 +315,14 @@ class Workflow(unittest.TestCase):
         with patch.object(ops, "remote", side_effect=lost):
             self.cli("rollback", expected=2)
         self.assertFalse((self.root / "pending.json").exists())
+        return active, previous
+
+    def test_lost_recovery_reply_can_only_recheck_the_current_state(self):
+        active, previous = self.lose_recovery_reply()
         self.assertTrue(self.cli("plan", "mirror")["recovery_check_required"])
         self.assertEqual(self.stamp(self.history), previous)
         with patch.object(managed, "switch", side_effect=AssertionError("switched")):
-            self.assertEqual(self.cli("rollback")["state"]["current"], "mirror")
+            self.assertEqual(self.cli("rollback")["state"], active)
 
     def test_foreign_recovery_record_or_different_confirmed_state_is_preserved(self):
         self.reconnect_failure()
@@ -332,3 +336,45 @@ class Workflow(unittest.TestCase):
                 self.cli("rollback", expected=2)
             self.assertEqual(self.stamp(retry), snapshot)
             self.assertEqual(managed.pointer(self.root), "mirror")
+
+    def test_recheck_plan_explains_that_rollback_only_confirms_the_current_state(self):
+        self.reconnect_failure()
+        pending = self.cli("plan", "installed")
+        self.assertTrue(pending["recovery_check_required"])
+        self.assertIn("doctor", pending["recovery"])
+        self.assertIn("rollback", pending["recovery"])
+        self.assertNotIn("되돌린다", pending["recovery"])
+
+    def test_changed_backup_during_recovery_sftp_does_not_complete_recheck(self):
+        self.reconnect_failure()
+        before = self.stamp(self.history)
+        retry = self.folder / "recovery-check.json"
+        marker = self.stamp(retry)
+        changed = {"current": "mirror", "previous": None}
+
+        def concurrent_update(config):
+            managed.persist(self.root / "state.json", self.record["manifest"], changed)
+
+        self.transfer.side_effect = concurrent_update
+        with patch.object(managed, "switch", side_effect=AssertionError("switched")):
+            self.assertIn("[RECOVERY_CHANGED]", self.cli("rollback", expected=2))
+            self.transfer.side_effect = None
+            self.assertIn("[RECOVERY_CHANGED]", self.cli("rollback", expected=2))
+        self.assertEqual(self.stamp(self.history), before)
+        self.assertEqual(self.stamp(retry), marker)
+        self.assertEqual(managed.inspect(self.root, self.record["manifest"]), changed)
+
+    def test_lost_reply_binds_the_first_observed_state_before_retry(self):
+        active, before = self.lose_recovery_reply()
+        retry = self.folder / "recovery-check.json"
+        self.assertEqual(ops.recovery_check(retry, self.record), "requested")
+        self.transfer.side_effect = ConnectionError("synthetic")
+        self.assertIn("[RECOVERY]", self.cli("rollback", expected=2))
+        self.assertEqual(ops.recovery_check(retry, self.record), active)
+        self.transfer.side_effect = None
+        changed = {"current": active["current"], "previous": None}
+        managed.persist(self.root / "state.json", self.record["manifest"], changed)
+        self.assertIn("[RECOVERY_CHANGED]", self.cli("rollback", expected=2))
+        self.assertEqual(self.stamp(self.history), before)
+        self.assertEqual(ops.recovery_check(retry, self.record), active)
+        self.assertEqual(managed.inspect(self.root, self.record["manifest"]), changed)

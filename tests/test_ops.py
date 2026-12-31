@@ -149,12 +149,13 @@ class Ops(unittest.TestCase):
             self.assertTrue(actual["reconnected"])
             self.assertEqual(actual["state"], active)
             self.assertEqual(self.ops.operation("rollback", *args, None)[0]["state"]["current"], "installed")
-            call.side_effect = [None, None, active]
+            call.side_effect = [None, None, active, active]
             with self.assertRaisesRegex(Invalid, "PENDING"):
                 self.ops.operation("apply", *args, "installed")
             with patch.object(self.ops, "verify", return_value=True):
                 self.assertEqual(self.ops.operation("rollback", *args, None)[0]["action"], "recover")
-                self.assertEqual(call.call_args.args[3], "recover")
+                self.assertEqual([item.args[3] for item in call.call_args_list[-3:]],
+                                 ["plan", "recover", "plan"])
 
     def test_unrecognised_or_untrusted_vm_stops_before_management(self):
         self.bundle()
@@ -441,7 +442,7 @@ class Ops(unittest.TestCase):
                 ("rollback", "recover", None, None, empty),
             ):
                 with self.subTest(action=action, profile=active["current"]):
-                    remote.side_effect = [prior, active]
+                    remote.side_effect = [prior, active, active] if action == "recover" else [prior, active]
                     result, status = self.ops.operation(call, *args, profile)
                     self.assertEqual(status, 0)
                     self.assertEqual(result["action"], action)
