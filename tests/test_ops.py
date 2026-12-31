@@ -22,6 +22,16 @@ class Ops(unittest.TestCase):
         self.before = {"current": "installed", "previous": None}
         self.node, self.release = "node02", "noble-r9700-v1"
 
+    def bundle(self, root=None):
+        root = root or self.root
+        folder = root / "run-install"
+        folder.mkdir()
+        (folder / "known_hosts").write_bytes(b"synthetic host identity\n")
+        (folder / "spent").write_text(self.record["manifest"] + "\n")
+        (folder / "port").write_bytes(b"10022\n")
+        (root / "receipt.json").write_text(json.dumps(self.record))
+        return folder
+
     def preview(self, profile="mirror"):
         return self.ops.preview(self.node, self.release, self.record, self.before, profile)
 
@@ -119,8 +129,7 @@ class Ops(unittest.TestCase):
             call.assert_not_called()
 
     def test_preview_prepare_apply_rollback_and_pending_recovery_dispatch(self):
-        (self.root / "run-install").mkdir()
-        (self.root / "receipt.json").write_text(json.dumps(self.record))
+        self.bundle()
         args = (self.root, self.node, self.release, self.record["image"])
         active = {"current": "mirror", "previous": "installed"}
         with patch.object(self.ops, "connect", return_value=[]), \
@@ -128,7 +137,8 @@ class Ops(unittest.TestCase):
              patch.object(self.ops, "remote") as call:
             call.return_value = self.before
             self.assertEqual(self.ops.operation("plan", *args, "mirror")[0], self.preview())
-            self.assertEqual(list((self.root / "run-install").iterdir()), [])
+            self.assertEqual({p.name for p in (self.root / "run-install").iterdir()},
+                             {"spent", "port", "known_hosts"})
             with self.assertRaises((Invalid, OSError)):
                 self.ops.operation("apply", *args, "mirror")
             self.assertEqual(call.call_args.args[3], "plan")
@@ -146,12 +156,123 @@ class Ops(unittest.TestCase):
                 self.assertEqual(call.call_args.args[3], "recover")
 
     def test_unrecognised_or_untrusted_vm_stops_before_management(self):
-        (self.root / "receipt.json").write_text(json.dumps(self.record))
+        self.bundle()
         with patch.object(self.ops, "connect", return_value=[]), \
              patch.object(self.ops, "session", return_value="wrong"), \
              patch.object(self.ops, "remote") as call, self.assertRaises(Invalid):
             self.ops.operation("apply", self.root, self.node, self.release, self.record["image"], "mirror")
         call.assert_not_called()
+
+    def test_exclusive_run_folder_before_opening_any_connection(self):
+        from bmkit import managed
+        folder = self.bundle()
+        args = (self.root, self.node, self.release, self.record["image"], "mirror")
+        with patch.object(self.ops, "connect", return_value=[]) as connect, \
+             patch.object(self.ops, "session", return_value="OK"), \
+             patch.object(self.ops, "remote", return_value=self.before):
+            with managed.exclusive(folder), self.assertRaises((Invalid, BlockingIOError)):
+                self.ops.operation("prepare", *args)
+            connect.assert_not_called()
+            folder.rename(self.root / "other")
+            folder.symlink_to(self.root / "other")
+            with self.assertRaises(ValueError):
+                self.ops.operation("prepare", *args)
+            connect.assert_not_called()
+            self.assertFalse((folder / "proposal.json").exists())
+
+    def test_evidence_change_after_state_query_prevents_any_action(self):
+        folder = self.bundle()
+        args = (self.root, self.node, self.release, self.record["image"])
+        plan = self.preview()
+        proposal = folder / "proposal.json"
+        self.ops.stage(proposal, plan, self.record)
+        original = proposal.read_bytes()
+        for mode in ("prepare", "apply", "rollback"):
+            runtime = {"prepare": "installed", "apply": "mirror", "rollback": None}[mode]
+            for path in (self.root / "receipt.json", folder / "spent", folder / "known_hosts",
+                         folder / "port"):
+                content = path.read_bytes()
+
+                def run(*args, **kwargs):
+                    self.assertEqual(args[3], "plan")
+                    path.write_bytes(b"altered")
+                    if mode == "rollback":
+                        return {"current": "installed", "previous": "mirror"}
+                    return self.before
+
+                with self.subTest(mode=mode, field=path.name), \
+                     patch.object(self.ops, "connect", return_value=[]), \
+                     patch.object(self.ops, "session", return_value="OK"), \
+                     patch.object(self.ops, "remote", side_effect=run) as remote:
+                    try:
+                        with self.assertRaises((Invalid, ValueError)):
+                            self.ops.operation(mode, *args, runtime)
+                        self.assertEqual(remote.call_count, 1)
+                        self.assertEqual(proposal.read_bytes(), original)
+                        self.assertEqual(path.read_bytes(), b"altered")
+                    finally:
+                        path.write_bytes(content)
+                        if proposal.read_bytes() != original:
+                            proposal.write_bytes(original)
+
+    def test_each_new_session_requires_unchanged_identity_evidence(self):
+        for changed in (0, 1, 2, 3):
+            calls = []
+
+            def step(name):
+                def check(*_):
+                    calls.append(name)
+                    return "OK"
+                return check
+
+            def guard():
+                if len(calls) == changed:
+                    raise Invalid("INPUT_CHANGED")
+
+            with self.subTest(after=changed), patch.object(self.ops, "session", side_effect=step("ssh")), \
+                 patch.object(self.ops, "roundtrip", side_effect=step("sftp")):
+                self.assertFalse(self.ops.verify([], self.node, "mirror", guard=guard))
+                self.assertEqual(calls, ["ssh", "ssh", "sftp"][:changed])
+
+    def test_message_dispatch_rechecks_inputs_before_starting_ssh(self):
+        with patch.object(self.ops.subprocess, "Popen", side_effect=AssertionError("opened")) as start:
+            def changed():
+                raise Invalid("INPUT_CHANGED")
+
+            with self.assertRaisesRegex(Invalid, "INPUT_CHANGED"):
+                self.ops.remote([], self.node, "a"*64, "apply", "mirror", self.before, guard=changed)
+            start.assert_not_called()
+
+    def test_input_change_during_new_session_prevents_commit(self):
+        import io
+        from unittest.mock import MagicMock
+
+        folder = self.bundle()
+        args = (self.root, self.node, self.release, self.record["image"], "mirror")
+        proposal = folder / "proposal.json"
+        self.ops.stage(proposal, self.preview(), self.record)
+        for path in (self.root / "receipt.json", folder / "known_hosts", proposal):
+            initial = path.read_bytes()
+            first, second = MagicMock(), MagicMock()
+            for child in (first, second):
+                child.__enter__.return_value = child
+                child.stdin = io.BytesIO()
+                child.poll.return_value = child.wait.return_value = 0
+            replies = [{"state": self.before}, {"verify": "mirror"},
+                       {"state": {"current": "mirror", "previous": "installed"}}]
+            with self.subTest(field=path.name), patch.object(self.ops, "connect", return_value=[]), \
+                 patch.object(self.ops, "session", return_value="OK"), \
+                 patch.object(self.ops, "roundtrip", side_effect=lambda _: path.write_bytes(b"edited")), \
+                 patch.object(self.ops, "receive", side_effect=replies), \
+                 patch.object(self.ops.subprocess, "Popen", side_effect=[first, second]):
+                try:
+                    with self.assertRaises(Invalid):
+                        self.ops.operation("apply", *args)
+                    self.assertEqual(path.read_bytes(), b"edited")
+                    self.assertIn(b"\nRESTORE\n", second.stdin.getvalue())
+                    self.assertNotIn(b"\nCOMMIT\n", second.stdin.getvalue())
+                finally:
+                    path.write_bytes(initial)
 
     def test_staging_does_not_replace_unrelated_content_or_a_redirect(self):
         path = self.root / "proposal.json"
@@ -169,10 +290,8 @@ class Ops(unittest.TestCase):
         self.ops.validate_stage(path, self.preview("installed"))
 
     def test_prepare_does_not_overwrite_an_edited_or_foreign_plan_with_the_same_fields(self):
-        folder = self.root / "run-install"
-        folder.mkdir()
+        folder = self.bundle()
         path = folder / "proposal.json"
-        (self.root/"receipt.json").write_text(json.dumps(self.record))
         args = (self.root, self.node, self.release, self.record["image"])
         earlier = self.preview()
         with patch.object(self.ops, "connect", return_value=[]), \
@@ -203,10 +322,8 @@ class Ops(unittest.TestCase):
         self.assertEqual(path.read_bytes(), initial)
 
     def test_repreparing_the_same_plan_keeps_the_verified_file_unchanged(self):
-        folder = self.root / "run-install"
-        folder.mkdir()
+        folder = self.bundle()
         path = folder / "proposal.json"
-        (self.root/"receipt.json").write_text(json.dumps(self.record))
         args = (self.root, self.node, self.release, self.record["image"])
         with patch.object(self.ops, "connect", return_value=[]), \
              patch.object(self.ops, "session", return_value="OK"), \
@@ -256,8 +373,7 @@ class Ops(unittest.TestCase):
                 self.assertEqual(fresh.call_count, int(outcome != "wrong"))
 
     def test_completion_requires_both_expected_target_and_retained_backup(self):
-        (self.root / "run-install").mkdir()
-        (self.root / "receipt.json").write_text(json.dumps(self.record))
+        self.bundle()
         args = (self.root, self.node, self.release, self.record["image"])
         active = {"current": "mirror", "previous": "installed"}
         no_backup = {"current": "mirror", "previous": None}

@@ -12,7 +12,7 @@ from .doctor import ERRORS, atomic, guest_identity
 from .labcheck import DEST, connect, roundtrip, session
 from .labguard import expected
 from .supply import external_root, release_files, NODE
-from .validation import Invalid, load, require
+from .validation import Invalid, evidence, load, require
 
 
 def source():
@@ -52,13 +52,17 @@ def stage(path, plan, record):
 
 
 def validate_stage(path, plan):
-    require(load(path, outside=True) == plan
-            and path.read_bytes() == json.dumps(plan, sort_keys=True).encode(), "STAGE")
+    require(evidence(path, 65536) == json.dumps(plan, sort_keys=True).encode(), "STAGE")
 
 
-def verify(config, node, profile):
+def verify(config, node, profile, *, guard=None):
+    def checked(call, *args):
+        if guard is not None:
+            guard()
+        return call(config, *args)
+
     try:
-        if session(config, guest_identity(node)) != "OK":
+        if checked(session, guest_identity(node)) != "OK":
             return False
         if profile is None:
             check = 'test ! -e "$HOME/.bmkit-lab/active" && test ! -L "$HOME/.bmkit-lab/active"'
@@ -68,9 +72,11 @@ def verify(config, node, profile):
                      f'test "$(readlink "$d")" = {profile} && '
                      'test "$("$d/node" --version)" = v24.22.3 && '
                      """test "$("$d/codex" --version)" = 'codex-cli 0.180.0'""")
-        if session(config, check + " && echo OK") != "OK":
+        if checked(session, check + " && echo OK") != "OK":
             return False
-        roundtrip(config)
+        checked(roundtrip)
+        if guard is not None:
+            guard()
         return True
     except ERRORS:
         return False
@@ -80,11 +86,13 @@ def receive(child):
     return managed.read_packet(child.stdout.fileno())
 
 
-def remote(config, node, manifest, command, runtime=None, before=None):
+def remote(config, node, manifest, command, runtime=None, before=None, *, guard=None):
     packet = {"command": command, "node": node, "manifest": manifest, "runtime": runtime,
               "before": before}
     run = shlex.join(["python3", "-IB", "-c", source()])
     cmd = ["ssh", *config, "-T", DEST, run]
+    if guard is not None:
+        guard()
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as child:
         try:
@@ -94,7 +102,7 @@ def remote(config, node, manifest, command, runtime=None, before=None):
             if command in ("apply", "rollback"):
                 target = runtime if command == "apply" else before["previous"]
                 require(target in managed.PROFILES and row == {"verify": target}, "SWITCH")
-                ok = verify(config, node, target)
+                ok = verify(config, node, target, guard=guard)
                 child.stdin.write(b"COMMIT\n" if ok else b"RESTORE\n")
                 child.stdin.flush()
                 row = receive(child)
@@ -116,35 +124,67 @@ def remote(config, node, manifest, command, runtime=None, before=None):
                     child.wait(timeout=30)
 
 
+def observed_inputs(root):
+    folder = root / "run-install"
+    return (load(root / "receipt.json", outside=True),
+            evidence(folder / "spent", 65), evidence(folder / "port", 6), source())
+
+
 def operation(command, prepared, node, release, sha256, runtime):
     require(command in ("plan", "prepare", "apply", "rollback")
             and (runtime in managed.PROFILES if command != "rollback" else runtime is None),
             "OPERATION")
     root = external_root(prepared)
-    record = load(root / "receipt.json", outside=True)
+    try:
+        with managed.exclusive(root / "run-install"):
+            return operate_locked(command, root, node, release, sha256, runtime)
+    except BlockingIOError as exc:
+        raise Invalid("OPERATION_BUSY") from exc
+
+
+def operate_locked(command, root, node, release, sha256, runtime):
+    folder = root / "run-install"
+    inputs = observed_inputs(root)
+    record = inputs[0]
     require(record["image"] == sha256 and re.fullmatch("[a-f0-9]{64}", record["manifest"]),
             "SCOPE")
     config = connect(root, node, release, sha256)
+    trusted = evidence(folder / "known_hosts", 4096)
+
+    def unchanged():
+        require(observed_inputs(root) == inputs and
+                evidence(folder / "known_hosts", 4096) == trusted, "INPUT_CHANGED")
+
+    unchanged()
     require(session(config, guest_identity(node)) == "OK", "GUEST")
     args = (config, node, record["manifest"])
-    before = remote(*args, "plan")
+    before = remote(*args, "plan", guard=unchanged)
+    unchanged()
     if before is None:
         require(command == "rollback", "PENDING")
-        state = remote(*args, "recover")
-        require(verify(config, node, state["current"]), "RECOVERY")
+        state = remote(*args, "recover", guard=unchanged)
+        require(verify(config, node, state["current"], guard=unchanged), "RECOVERY")
         return {"action": "recover", "state": state, "physical": False}, 0
     if command == "rollback":
         require(before["previous"] in managed.PROFILES, "NO_BACKUP")
     else:
         plan = preview(node, release, record, before, runtime)
-        path = root / "run-install" / "proposal.json"
+        path = folder / "proposal.json"
         if command == "plan":
             return plan, 0
         if command == "prepare":
+            unchanged()
             stage(path, plan, record)
             return {"action": "prepare", "proposal": plan}, 0
-        validate_stage(path, plan)
-    after = remote(*args, command, runtime, before)
+
+    def confirm_inputs():
+        unchanged()
+        if command == "apply":
+            validate_stage(path, plan)
+
+    confirm_inputs()
+    after = remote(*args, command, runtime, before, guard=confirm_inputs)
+    confirm_inputs()
     target = runtime if command == "apply" else before["previous"]
     # 이미 활성화된 판본은 직전 백업을 그대로 유지해야 한다.
     expected_state = before if target == before["current"] else {
