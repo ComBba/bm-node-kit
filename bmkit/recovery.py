@@ -304,6 +304,9 @@ def run(prepared, node, release, sha256, runtime=None):
             results.append(boot(folder, target, trusted[0], cycle, receipt["manifest"], runtime,
                                 identity, unchanged, prior))
             require(copy_identity(folder) == identity, "REPLACED")
+            # 초기 설치에는 마지막 운영 기록이 없다. 첫 관측의 백업도 이후 두 회차에 고정한다.
+            if prior is None:
+                prior = results[-1]["verified_state"]
         unchanged()
         verify_installed(source)
         require(all(row["within_5_minutes_after_marker"] for row in results), "TIMING")

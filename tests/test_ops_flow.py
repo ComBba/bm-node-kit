@@ -153,6 +153,43 @@ class Workflow(unittest.TestCase):
             self.assertEqual(checks["fresh_ssh"]["status"], "PASS")
             self.assertEqual(checks["vpn_registration"]["status"], "BLOCKED")
 
+    def test_reconnect_after_rollback_checks_the_saved_state_and_both_tools_every_time(self):
+        from bmkit import recovery
+        self.cli("prepare", "installed")
+        self.cli("apply", "installed")
+        self.cli("prepare", "mirror")
+        self.cli("apply", "mirror")
+        prior = self.cli("rollback")
+        history = self.stamp(self.history)
+        saved = self.stamp(self.root / "state.json")
+        count = self.transfer.call_count
+
+        def unchanged():
+            self.assertEqual(self.stamp(self.history), history)
+            self.assertEqual(self.stamp(self.root / "state.json"), saved)
+
+        with (patch.object(recovery, "session", return_value="OK") as fresh,
+              patch.object(recovery, "roundtrip", self.transfer),
+              patch.object(recovery, "remote", side_effect=self.exchange) as check):
+            for n in range(3):
+                config = [f"connection-{n}"]
+                _, observed = recovery.check_access(
+                    config, "node02", self.record["manifest"], "installed",
+                    guard=unchanged, prior=prior["state"])
+                self.assertEqual(observed, {"current": "installed", "previous": "mirror"})
+                fresh.assert_any_call(config, doctor.guest_identity("node02"))
+                self.transfer.assert_called_with(config)
+                self.assertEqual(check.call_args.args[3:], ("check", "installed"))
+            self.assertEqual(self.transfer.call_count, count + 3)
+            self.assertEqual(check.call_count, 3)
+            # 게스트 출력이 정상이더라도 실제 도구가 바뀌면 SFTP와 성공 기록에 이르지 않는다.
+            (self.root / "installed/codex").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "DIGEST"):
+                recovery.check_access([], "node02", self.record["manifest"], "installed",
+                                      guard=unchanged, prior=prior["state"])
+            self.assertEqual(self.transfer.call_count, count + 3)
+            unchanged()
+
     def test_busy_or_bad_input_does_not_replace_the_previous_proposal(self):
         self.cli("prepare", "installed")
         self.cli("apply", "installed")

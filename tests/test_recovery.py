@@ -160,7 +160,8 @@ class Recovery(unittest.TestCase):
                 def cycle(*args):
                     if when == "last" and args[3] == 3:
                         replace()
-                    return {"within_5_minutes_after_marker": True}
+                    return {"within_5_minutes_after_marker": True,
+                            "verified_state": {"current": None, "previous": None}}
 
                 with (patch.object(r, "preflight", return_value=self.target),
                       patch.object(r, "load", return_value={"manifest": "b"*64}),
@@ -191,6 +192,27 @@ class Recovery(unittest.TestCase):
             check.assert_not_called()
             transfer.assert_not_called()
 
+    def test_first_observed_backup_is_pinned_when_the_old_install_has_no_history(self):
+        r = self.recovery
+        first = {"current": "installed", "previous": "mirror"}
+        observed = []
+
+        def cycle(*args):
+            observed.append(args[-1])
+            return {"verified_state": first, "within_5_minutes_after_marker": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            self.prior(root)
+            with (patch.object(r, "preflight", return_value=self.target),
+                  patch.object(r, "load", return_value={"manifest": "b"*64}),
+                  patch.object(r, "client_identity"), patch.object(r, "confirm_metadata"),
+                  patch.object(r, "clone", return_value=root / ("run-recovery-" + "a"*16)),
+                  patch.object(r, "copy_identity", return_value=(1, 2)),
+                  patch.object(r, "check_space"), patch.object(r, "boot", side_effect=cycle)):
+                r.run(root, "node02", "noble-r9700-v1", "f"*64, "installed")
+        self.assertEqual(observed, [None, first, first])
+
     def test_replica_space_before_clone_and_again_before_every_reboot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -212,7 +234,8 @@ class Recovery(unittest.TestCase):
                 usage.return_value.free += 1 + 256 * 1024**2
                 def first(*args):
                     usage.return_value.free -= 1
-                    return {"within_5_minutes_after_marker":True}
+                    return {"within_5_minutes_after_marker": True,
+                            "verified_state": {"current": None, "previous": None}}
                 boot.side_effect = first
                 with self.assertRaisesRegex(Invalid, "SPACE"):
                     self.recovery.run(root, "node02", "noble-r9700-v1", "f"*64)
