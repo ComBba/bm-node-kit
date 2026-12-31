@@ -103,7 +103,7 @@ class Workflow(unittest.TestCase):
             self.assertEqual(main(), expected, err.getvalue())
         if expected == 2:
             self.assertEqual(out.getvalue(), "")
-            return
+            return err.getvalue()
         result = json.loads(out.getvalue())
         if action in ("apply", "rollback"):
             self.assertEqual(json.loads(self.history.read_bytes())["result"], result)
@@ -189,3 +189,89 @@ class Workflow(unittest.TestCase):
         self.assertEqual(managed.pointer(self.root), "installed")
         self.assertEqual(self.transfer.call_count, 2)
         self.assertFalse((self.root / "pending.json").exists())
+
+    def committed_with_journal(self):
+        self.cli("prepare", "installed")
+        self.cli("apply", "installed")
+        old = managed.inspect(self.root, self.record["manifest"])
+        self.cli("prepare", "mirror")
+        active = self.cli("apply", "mirror")["state"]
+        managed.persist(self.root / "pending.json", self.record["manifest"], {"old": old, "new": active})
+        return active
+
+    def reconnect_failure(self):
+        active = self.committed_with_journal()
+        before = self.stamp(self.history)
+        self.transfer.side_effect = ConnectionError("synthetic")
+        reason = self.cli("rollback", expected=2)
+        self.assertIn("[RECOVERY]", reason)
+        self.assertEqual(self.stamp(self.history), before)
+        self.assertFalse((self.root / "pending.json").exists())
+        self.assertEqual(managed.inspect(self.root, self.record["manifest"]), active)
+        self.transfer.side_effect = None
+        return reason
+
+    def test_recovery_error_identifies_the_safe_checks(self):
+        message = self.reconnect_failure()
+        for text in ("plan", "doctor", "rollback"):
+            self.assertIn(text, message)
+
+    def test_recheck_after_recovery_never_switches_to_the_other_version(self):
+        self.reconnect_failure()
+        saved = self.stamp(self.root / "state.json")
+        plan = self.cli("plan", "mirror")
+        self.assertEqual((plan["current"], plan["previous"]), ("mirror", "installed"))
+        with patch.object(doctor, "preflight"), \
+             patch.object(doctor, "probe", return_value=(dict.fromkeys(doctor.PROBES, True), {})):
+            self.assertEqual(self.cli("doctor", expected=3)["checks"]["fresh_ssh"]["status"], "PASS")
+        reply = self.cli("rollback")
+        self.assertEqual(managed.pointer(self.root), "mirror")
+        self.assertEqual(self.stamp(self.root / "state.json"), saved)
+        self.assertEqual(reply["action"], "recover")
+        self.assertTrue(plan["recovery_check_required"])
+        self.assertNotIn("recovery_check_required", self.cli("plan", "mirror"))
+        # 새 확인이 성공한 다음부터는 일반적인 이전 버전 복원을 다시 요청할 수 있다.
+        self.assertEqual(self.cli("rollback")["state"]["current"], "installed")
+
+    def test_repeated_failures_and_interrupted_recheck_keep_the_confirmed_tool(self):
+        self.reconnect_failure()
+        previous = self.stamp(self.history)
+        self.transfer.side_effect = ConnectionError("synthetic")
+        with patch.object(managed, "switch", side_effect=AssertionError("switched")):
+            self.assertIn("[RECOVERY]", self.cli("rollback", expected=2))
+            self.cli("prepare", "installed", expected=2)
+            self.cli("apply", "installed", expected=2)
+            self.assertEqual(self.stamp(self.history), previous)
+            self.transfer.side_effect = None
+            self.assertEqual(self.cli("rollback")["state"]["current"], "mirror")
+
+    def test_lost_recovery_reply_can_only_recheck_the_current_state(self):
+        self.committed_with_journal()
+        previous = self.stamp(self.history)
+
+        def lost(*args, **kwargs):
+            result = self.exchange(*args, **kwargs)
+            if args[3] == "recover":
+                raise ConnectionError("synthetic")
+            return result
+
+        with patch.object(ops, "remote", side_effect=lost):
+            self.cli("rollback", expected=2)
+        self.assertFalse((self.root / "pending.json").exists())
+        self.assertTrue(self.cli("plan", "mirror")["recovery_check_required"])
+        self.assertEqual(self.stamp(self.history), previous)
+        with patch.object(managed, "switch", side_effect=AssertionError("switched")):
+            self.assertEqual(self.cli("rollback")["state"]["current"], "mirror")
+
+    def test_foreign_recovery_record_or_different_confirmed_state_is_preserved(self):
+        self.reconnect_failure()
+        retry = self.folder / "recovery-check.json"
+        record = json.loads(retry.read_bytes())
+        for edited in ({"unrelated": True}, record | {"manifest": "f"*64},
+                       record | {"result": {"recheck": {"current": "installed", "previous": "mirror"}}}):
+            retry.write_text(json.dumps(edited, sort_keys=True))
+            snapshot = self.stamp(retry)
+            with patch.object(managed, "switch", side_effect=AssertionError("switched")):
+                self.cli("rollback", expected=2)
+            self.assertEqual(self.stamp(retry), snapshot)
+            self.assertEqual(managed.pointer(self.root), "mirror")

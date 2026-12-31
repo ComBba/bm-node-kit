@@ -96,6 +96,10 @@ def main():
     try:
         value, code = execute()
     except Invalid as exc:
+        if str(exc) == "RECOVERY":
+            print("복구 후 새 연결 미확인 [RECOVERY] · rollback을 바로 반복하지 마세요. "
+                  "같은 설치의 plan과 doctor로 확정 경로와 접속을 먼저 확인하세요.", file=sys.stderr)
+            return 2
         print(f"입력 거부 [{exc}]", file=sys.stderr)
         return 2
     except RemoteError as exc:

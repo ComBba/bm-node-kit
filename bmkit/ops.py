@@ -176,6 +176,20 @@ def prior_result(path, record, node, release):
     return raw
 
 
+def recovery_check(path, record):
+    if not path.exists() and not path.is_symlink():
+        return None
+    raw = evidence(path, 4096)
+    try:
+        state = json.loads(raw)["result"]["recheck"]
+        if state not in (None, "requested"):
+            managed.validate(state)
+    except (ValueError, TypeError, KeyError) as exc:
+        raise Invalid("RECOVERY_RECORD") from exc
+    require(raw == encode_result(record, {"recheck": state}), "RECOVERY_RECORD")
+    return state
+
+
 def observed_inputs(root):
     folder = root / "run-install"
     return (load(root / "receipt.json", outside=True),
@@ -204,14 +218,23 @@ def operate_locked(command, root, node, release, sha256, runtime):
     trusted = evidence(folder / "known_hosts", 4096)
 
     history = folder / "last-operation.json"
+    retry = folder / "recovery-check.json"
+    recheck = recovery_check(retry, record)
     updating = command in ("apply", "rollback")
     previous = prior_result(history, record, node, release) if updating else None
 
     def unchanged():
         require(observed_inputs(root) == inputs and
                 evidence(folder / "known_hosts", 4096) == trusted, "INPUT_CHANGED")
+        require(recovery_check(retry, record) == recheck, "RECOVERY_CHANGED")
         if updating:
             require(prior_result(history, record, node, release) == previous, "HISTORY_CHANGED")
+
+    def remember(state):
+        nonlocal recheck
+        unchanged()
+        atomic(retry, encode_result(record, {"recheck": state}))
+        recheck = state
 
     def finish(action, state):
         unchanged()
@@ -219,6 +242,9 @@ def operate_locked(command, root, node, release, sha256, runtime):
         result = confirmed(action, node, release, state, now)
         try:
             atomic(history, encode_result(record, result))
+            if action == "recover":
+                require(recovery_check(retry, record) == recheck, "RECOVERY_CHANGED")
+                atomic(retry, encode_result(record, {"recheck": None}))
         except OSError as exc:
             # 원격 확정 뒤 기록 실패는 재시도 전에 상태 조회가 필요하다.
             raise Invalid("RESULT_NOT_RECORDED") from exc
@@ -234,7 +260,23 @@ def operate_locked(command, root, node, release, sha256, runtime):
     unchanged()
     if before is None:
         require(command == "rollback", "PENDING")
+        require(recheck in (None, "requested"), "RECOVERY_CHANGED")
+        # 응답을 잃어도 같은 요청이 일반 판본 전환으로 바뀌지 않게 한다.
+        if recheck is None:
+            remember("requested")
         state = remote(*args, "recover", guard=unchanged)
+        remember(state)
+    elif recheck is not None:
+        if command == "plan":
+            plan = preview(node, release, record, before, runtime)
+            return {**plan, "recovery_check_required": True}, 0
+        require(command == "rollback", "RECOVERY")
+        require(recheck == "requested" or before == recheck, "RECOVERY_CHANGED")
+        state = before
+        if state["current"] is not None:
+            checked = remote(*args, "check", state["current"], guard=unchanged)
+            require(checked == state, "RECOVERY_CHANGED")
+    if recheck is not None:
         require(verify(config, node, state["current"], guard=unchanged), "RECOVERY")
         return finish("recover", state)
     if command == "rollback":

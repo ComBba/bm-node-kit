@@ -64,6 +64,19 @@ python3 -B -m bmkit doctor "$@"
 - 운영 명령은 성공 시 0, 입력 오류·거부·통신 실패 시 2를 반환한다. `QUEUE`이면 작업 접수를 멈추고 남은 작업부터 끝낸다. `DIGEST`·`VERSION`이면 보관본과 실행 파일을 대조한다. `JOURNAL`·`STALE`이면 상태 및 미완료 기록을 보존한다. `RECONNECT`는 새 연결 검증 실패, `REMOTE_TIMEOUT`은 메시지 기한 초과다. 게스트의 임의 오류 원문은 출력하지 않는다. 관리 PC는 파이프를 닫은 뒤에도 남은 [자식 프로세스](https://docs.python.org/3.12/library/subprocess.html#subprocess.Popen.terminate)에만 종료를 요청한다.
 - 응답 유실 시 실제 확정 여부가 불명확할 수 있다. 작업 접수를 멈춘 채 `plan`으로 다시 확인한다. 미완료 기록이 있다면 `rollback`이 확정된 상태와 미완료 기록, 실제 도구를 대조해 복구한다. 판본 불일치나 손상이 있으면 기록을 지우거나 임의로 전환하지 않는다. 정상 복원 뒤에도 `doctor`로 다시 확인한다.
 
+### 복구는 끝났지만 새 연결에 실패한 경우
+
+`[RECOVERY]`는 미완료 기록을 처리한 뒤 새 SSH·SFTP 확인이 끝나지 않았다는 뜻이다. **`rollback`을 바로 반복하지 않는다.** 이미 미완료 기록이 사라졌을 수 있으므로, 다음 명령을 같은 관리 PC와 실험 폴더에서 차례로 실행한다. 아래는 목표가 `mirror`인 예다.
+
+```sh
+python3 -B -m bmkit plan "$@" --runtime mirror
+python3 -B -m bmkit doctor "$@"
+```
+
+1. `plan`의 `current`, `previous`를 원래 계획과 대조한다. `doctor`의 호스트·새 SSH·SFTP 상태를 확인하고 실패가 남아 있으면 작업 접수를 멈춘 채 원인을 먼저 고친다. 실제 등록 조건이 남아 있는 가상 환경은 항목별 판정과 종료 3을 함께 본다.
+2. `recovery_check_required`가 참이고 확정 경로가 예상과 같을 때만 같은 폴더에서 `python3 -B -m bmkit rollback "$@"`을 한 번 실행한다. 관리 PC의 `run-install/recovery-check.json`에 미확인 요청이 있으면 활성 경로를 바꾸지 않고 도구·새 세션·전송을 확인한다. 확인에 실패하면 요청과 마지막 성공 이력을 보존한다. 확인할 때까지 새 준비·적용을 중단한다.
+3. 응답의 `action`이 `recover`이고 버전·경로가 맞는지 확인한다. 재확인 표시가 없을 때의 `rollback`은 직전 검증본으로 전환하는 일반 복원이다. 전환이 목적일 때만 새로 요청한다. 다른 설치의 기록, 바뀐 확정 상태나 손상된 근거를 발견하면 임의로 지우거나 덮어쓰지 않는다.
+
 ### 합성 시험 재현
 
 ```sh
