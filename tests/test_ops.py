@@ -566,7 +566,16 @@ class Ops(unittest.TestCase):
                 call.side_effect = [start, incorrect, start, expected]
                 with self.assertRaisesRegex(Invalid, "RESULT"):
                     self.ops.operation(mode, *args, target)
-                self.assertEqual(self.ops.operation(mode, *args, target)[0]["state"], expected)
+                if mode == "rollback":
+                    # 게스트는 확정했지만 첫 응답에서 백업이 누락됐다. 재시도는 조회만 한다.
+                    call.reset_mock()
+                    call.side_effect = [expected, expected, expected]
+                    with patch.object(self.ops, "verify", return_value=True):
+                        reply = self.ops.operation(mode, *args, target)[0]
+                    self.assertEqual([c.args[3] for c in call.call_args_list], ["plan", "check", "plan"])
+                else:
+                    reply = self.ops.operation(mode, *args, target)[0]
+                self.assertEqual(reply["state"], expected)
 
     def test_operation_errors_are_not_build_errors_and_do_not_print_auth_details(self):
         from bmkit.__main__ import main

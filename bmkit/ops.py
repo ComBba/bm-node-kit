@@ -34,7 +34,7 @@ def preview(node, release, record, before, runtime):
             "previous": before["previous"], "target": runtime, "changes": changes,
             "physical": False, "reboot": False,
             "risk": "전용 도구를 전환한다. 작업이 남거나 새 SSH·SFTP 확인이 실패하면 중단한다.",
-            "recovery": "기존 연결로 복원한다. 이전 검증본이 있을 때 rollback으로 되돌린다."}
+            "recovery": "기존 연결로 복원한다. 이전 검증본은 rollback으로 복원한다. 직전 복원 반복은 확인만 한다."}
 
 
 def stage(path, plan, record):
@@ -176,13 +176,26 @@ def prior_result(path, record, node, release):
     return raw
 
 
+def reversed_pair(state):
+    managed.validate(state)
+    require(state["previous"] in managed.PROFILES, "NO_BACKUP")
+    return {"current": state["previous"], "previous": state["current"]}
+
+
+def restoring(marker):
+    return isinstance(marker, dict) and set(marker) == {"rollback_from", "observed"}
+
+
 def recovery_check(path, record):
     if not path.exists() and not path.is_symlink():
         return None
     raw = evidence(path, 4096)
     try:
         state = json.loads(raw)["result"]["recheck"]
-        if state not in (None, "requested"):
+        if restoring(state):
+            origin = state["rollback_from"]
+            require(state["observed"] in (None, origin, reversed_pair(origin)), "RECOVERY_RECORD")
+        elif state not in (None, "requested"):
             managed.validate(state)
     except (ValueError, TypeError, KeyError) as exc:
         raise Invalid("RECOVERY_RECORD") from exc
@@ -242,7 +255,7 @@ def operate_locked(command, root, node, release, sha256, runtime):
         result = confirmed(action, node, release, state, now)
         try:
             atomic(history, encode_result(record, result))
-            if action == "recover":
+            if recheck is not None:
                 require(recovery_check(retry, record) == recheck, "RECOVERY_CHANGED")
                 atomic(retry, encode_result(record, {"recheck": None}))
         except OSError as exc:
@@ -258,7 +271,38 @@ def operate_locked(command, root, node, release, sha256, runtime):
     else:
         before = remote(*args, "plan", guard=unchanged)
     unchanged()
-    if before is None:
+    # 완료 응답의 출력 직전에도 프로세스가 끝날 수 있다. 확정 이력이 있으면
+    # 반대 방향 전환에는 별도의 prepare와 apply로 목표를 명시해야 한다.
+    if command == "rollback" and before is not None and recheck is None and previous:
+        last = json.loads(previous)["result"]
+        if last["action"] == "rollback":
+            require(last["state"] == before, "RECOVERY_CHANGED")
+            remember({"rollback_from": reversed_pair(before), "observed": before})
+
+    action = "recover"
+    if restoring(recheck):
+        origin = recheck["rollback_from"]
+        target = reversed_pair(origin)
+        if command == "plan" and before is not None:
+            plan = preview(node, release, record, before, runtime)
+            return {**plan, "recovery_check_required": True, "rollback_target": target["current"],
+                    "recovery": "plan과 doctor로 복원 목표와 접속을 대조한다. "
+                                "rollback은 확정 경로만 재확인한다."}, 0
+        require(command == "rollback", "RECOVERY" if before is not None else "PENDING")
+        state = before
+        if state is None:
+            require(recheck["observed"] is None, "RECOVERY_CHANGED")
+            # 이전 복원과 같은 방향의 미완료 기록만 게스트 잠금 안에서 정리한다.
+            state = remote(*args, "recover", before=origin, guard=unchanged)
+        require(state in (origin, target) and recheck["observed"] in (None, state),
+                "RECOVERY_CHANGED")
+        if recheck["observed"] is None:
+            remember({**recheck, "observed": state})
+        if state == target:
+            action = "rollback"
+        require(remote(*args, "check", state["current"], guard=unchanged) == state,
+                "RECOVERY_CHANGED")
+    elif before is None:
         require(command == "rollback", "PENDING")
         require(recheck in (None, "requested"), "RECOVERY_CHANGED")
         # 응답을 잃어도 같은 요청이 일반 판본 전환으로 바뀌지 않게 한다.
@@ -284,9 +328,10 @@ def operate_locked(command, root, node, release, sha256, runtime):
         require(verify(config, node, state["current"], guard=unchanged), "RECOVERY")
         # 게스트의 복구 잠금은 새 SSH와 SFTP를 확인하기 전에 풀린다.
         require(remote(*args, "plan", guard=unchanged) == state, "RECOVERY_CHANGED")
-        return finish("recover", state)
+        return finish(action, state)
     if command == "rollback":
-        require(before["previous"] in managed.PROFILES, "NO_BACKUP")
+        reversed_pair(before)
+        remember({"rollback_from": before, "observed": None})
     else:
         plan = preview(node, release, record, before, runtime)
         path = folder / "proposal.json"

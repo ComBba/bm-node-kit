@@ -96,14 +96,27 @@ def main():
     try:
         value, code = execute()
     except Invalid as exc:
-        if str(exc) == "RECOVERY":
-            print("복구 후 새 연결 미확인 [RECOVERY] · rollback을 바로 반복하지 마세요. "
+        if str(exc) == "RECOVERY_CHANGED":
+            print("확정 상태 불일치 [RECOVERY_CHANGED] · rollback을 반복하지 마세요. "
+                  "같은 폴더에서 plan과 doctor를 먼저 확인하세요. 미확인 요청이 없고 "
+                  "신원과 상태를 대조했다면 목표를 지정해 plan --runtime <목표> → "
+                  "prepare → apply를 진행하세요.", file=sys.stderr)
+            return 2
+        if str(exc) == "PENDING":
+            print("미완료 기록 [PENDING] · 기록을 보존하세요. 같은 관리 폴더의 doctor로 "
+                  "신원과 접속을 확인하고 큐가 비었을 때만 rollback으로 기록을 대조하세요.",
+                  file=sys.stderr)
+            return 2
+        if str(exc) in {"RECOVERY", "RECOVERY_RECORD", "REMOTE",
+                        "REMOTE_TIMEOUT", "RESULT_NOT_RECORDED", "JOURNAL", "HISTORY_CHANGED"}:
+            print(f"확정 상태 확인 필요 [{exc}] · rollback을 바로 반복하지 마세요. "
                   "같은 설치의 plan과 doctor로 확정 경로와 접속을 먼저 확인하세요.", file=sys.stderr)
             return 2
         print(f"입력 거부 [{exc}]", file=sys.stderr)
         return 2
     except RemoteError as exc:
-        print(f"원격 작업 중단 [{exc}]", file=sys.stderr)
+        print(f"원격 작업 중단 [{exc}] · rollback을 반복하기 전에 plan과 doctor를 확인하세요.",
+              file=sys.stderr)
         return 2
     except subprocess.SubprocessError:
         print("준비 중단 [BUILDER]", file=sys.stderr)

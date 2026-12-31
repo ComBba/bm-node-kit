@@ -243,3 +243,13 @@ class LabCheck(unittest.TestCase):
                 scan.assert_not_called()
                 self.assertEqual(record.read_bytes(), b"preserve")
             known.unlink()
+
+    def test_recorded_port_numeric_boundaries(self):
+        for value in (1000, 1023, 1024, 65535, 65536, 99999):
+            with self.subTest(port=value):
+                (self.root / "port").write_text(f"{value}\n")
+                if 1024 <= value <= 65535:
+                    self.assertEqual(self.check.recorded_port(self.root), value)
+                else:
+                    with self.assertRaisesRegex(Invalid, "PORT"):
+                        self.check.recorded_port(self.root)

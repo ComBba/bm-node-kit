@@ -604,3 +604,24 @@ class Launch(unittest.TestCase):
             partition.return_value = "d"*64
             with self.assertRaises(ValueError):
                 self.lab.confirm_metadata(root, receipt | {"efi": "d"*64})
+
+
+class RestartGuards(unittest.TestCase):
+    def test_restart_forbids_grant_channel(self):
+        from bmkit import lab, labguard
+        with self.assertRaisesRegex(ValueError, "CYCLE"):
+            lab.qemu(labguard.expected("node02"), "/tmp/gate.sock", "install", 23456, restart=1)
+
+    def test_nonempty_replica_stops_before_source_reads(self):
+        from bmkit import lab
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "run-install").mkdir()
+            for name in ("spent", "install.log", "install.comparison.json"):
+                (root / "run-install" / name).write_bytes(b"invalid")
+            dest = root / ("run-recovery-" + "a"*16)
+            dest.mkdir()
+            (dest / "kept").write_bytes(b"saved")
+            with self.assertRaisesRegex(ValueError, "REUSE"):
+                lab.copy_installed(root, dest, "a"*64)
+            self.assertEqual((dest / "kept").read_bytes(), b"saved")
