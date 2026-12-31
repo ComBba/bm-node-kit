@@ -353,6 +353,13 @@ def installed_source(installed, root, case, record, node, release, sha256):
     return source
 
 
+def verify_installed(folder):
+    empty, recorded = load(folder / "install.comparison.json", outside=True)
+    installation_change(empty, recorded)
+    require(snapshot(folder) == recorded, "POST_INSTALL")
+    return recorded
+
+
 def recovery_folder(folder):
     return re.fullmatch(r"run-recovery-[0-9a-f]{16}", folder.name) is not None
 
@@ -377,9 +384,7 @@ def copy_installed(root, destination, digest, *, installed=None, guard=None):
     initial, final = load(folder / "install.writes.json", outside=True)
     compare(initial, final, "install")
     nvme.review(folder, "install", digest)
-    empty, recorded = load(folder / "install.comparison.json", outside=True)
-    installation_change(empty, recorded)
-    require(snapshot(folder) == recorded, "POST_INSTALL")
+    recorded = verify_installed(folder)
     if guard is not None:
         guard(destination)
     copy_disk(source, disk)

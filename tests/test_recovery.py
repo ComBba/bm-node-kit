@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -91,9 +92,104 @@ class Recovery(unittest.TestCase):
         installed.mkdir()
         (installed / "install.log").write_bytes(self.log)
         (installed / "port").write_bytes(b"23456\n")
+        from bmkit.lab import snapshot
+        (installed / "spent").write_text("b"*64 + "\n")
+        (installed / "blank.raw").write_bytes(b"preserved")
+        for name in self.recovery.FIRMWARE:
+            (installed / name).write_bytes(b"original")
+        saved = snapshot(installed)
+        empty = {"blank.raw": saved["blank.raw"][:2] + [0, 1, "0"*64]}
+        (installed / "install.comparison.json").write_text(json.dumps([empty, saved]))
         record = installed / "known_hosts"
         record.write_bytes(b"[127.0.0.1]:23456 ssh-ed25519 " + base64.b64encode(b"test") + b"\n")
         return record
+
+    def test_controller_history_and_unfinished_recovery_block_the_wrong_runtime_before_copy(self):
+        from bmkit import managed, ops
+        r = self.recovery
+        record = {"manifest": "b"*64, "plan": "a"*64, "image": "f"*64}
+        node, release = "node02", "noble-r9700-v1"
+        state = {"current": "installed", "previous": "mirror"}
+        saved = ops.confirmed("rollback", node, release, state, "2026-12-31T01:23:45+09:00")
+        for case in ("wrong", "omitted", "stale", "pending", "busy", "edited"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                prior = self.prior(root).parent
+                bound = record if case != "stale" else record | {"manifest": "0"*64}
+                history = prior / "last-operation.json"
+                raw = ops.encode_result(bound, saved)
+                history.write_bytes(raw)
+                if case == "pending":
+                    (prior / "recovery-check.json").write_bytes(ops.encode_result(record, {"recheck": state}))
+                if case == "edited":
+                    history.write_bytes(raw.replace(b"0.180.0", b"0.170.0"))
+                runtime = {"wrong": "mirror", "omitted": None}.get(case, "installed")
+                contents = history.read_bytes()
+                from contextlib import nullcontext
+                with (patch.object(r, "preflight", return_value=self.target),
+                      patch.object(r, "load", return_value=record),
+                      patch.object(r, "client_identity"), patch.object(r, "confirm_metadata"),
+                      patch.object(r, "check_space"), patch.object(r, "clone") as clone,
+                      patch.object(r, "copy_identity"),
+                      patch.object(r, "boot", return_value={"within_5_minutes_after_marker": True}) as boot,
+                      managed.exclusive(prior) if case == "busy" else nullcontext()):
+                    with self.assertRaises((Invalid, BlockingIOError)):
+                        r.run(root, node, release, record["image"], runtime)
+                    clone.assert_not_called()
+                    boot.assert_not_called()
+                    self.assertEqual(history.read_bytes(), contents)
+
+    def test_changed_original_during_copy_or_after_last_boot_never_passes(self):
+        r = self.recovery
+        for when in ("clone", "last"):
+            with self.subTest(when=when), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                source = self.prior(root).parent
+                raw = source / "blank.raw"
+
+                def replace():
+                    data = raw.read_bytes()
+                    raw.rename(source / "preserved")
+                    raw.write_bytes(data)
+
+                def make(*args):
+                    if when == "clone":
+                        replace()
+                    return root / ("run-recovery-" + "a"*16)
+
+                def cycle(*args):
+                    if when == "last" and args[3] == 3:
+                        replace()
+                    return {"within_5_minutes_after_marker": True}
+
+                with (patch.object(r, "preflight", return_value=self.target),
+                      patch.object(r, "load", return_value={"manifest": "b"*64}),
+                      patch.object(r, "client_identity"), patch.object(r, "confirm_metadata"),
+                      patch.object(r, "clone", side_effect=make),
+                      patch.object(r, "copy_identity", return_value=(1, 2)),
+                      patch.object(r, "check_space"), patch.object(r, "boot", side_effect=cycle) as boot):
+                    with self.assertRaisesRegex(Invalid, "ORIGINAL"):
+                        r.run(root, "node02", "noble-r9700-v1", "f"*64)
+                    self.assertEqual(boot.call_count, 0 if when == "clone" else 3)
+
+    def test_runtime_verification_matches_the_previous_profile_and_stops_on_changed_trust(self):
+        r = self.recovery
+        current = {"current": "installed", "previous": "mirror"}
+        with (patch.object(r, "session", return_value="OK") as session,
+              patch.object(r, "roundtrip") as transfer,
+              patch.object(r, "remote", return_value=current | {"previous": None}) as check):
+            with self.assertRaisesRegex(Invalid, "RUNTIME"):
+                r.check_access([], "node02", "a"*64, "installed", guard=lambda: None, prior=current)
+            transfer.assert_not_called()
+            check.reset_mock()
+            session.reset_mock()
+            from unittest.mock import Mock
+            stop = Mock(side_effect=[None, Invalid("HOST_CHANGED")])
+            with self.assertRaisesRegex(Invalid, "HOST_CHANGED"):
+                r.check_access([], "node02", "a"*64, "installed", guard=stop, prior=current)
+            session.assert_called_once()
+            check.assert_not_called()
+            transfer.assert_not_called()
 
     def test_replica_space_before_clone_and_again_before_every_reboot(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -216,7 +312,7 @@ class Recovery(unittest.TestCase):
         with patch.object(self.recovery, "session", return_value="mismatch"), \
              patch.object(self.recovery, "roundtrip") as copy:
             with self.assertRaises(Invalid):
-                self.recovery.check_access([], "node02")
+                self.recovery.check_access([], "node02", "a"*64, "installed", guard=lambda: None, prior=None)
             copy.assert_not_called()
 
     def test_recovery_must_refuse_unfinished_install_before_copying(self):
@@ -234,13 +330,15 @@ class Recovery(unittest.TestCase):
         with patch.object(self.recovery, "session", return_value="OK"), \
              patch.object(self.recovery, "roundtrip") as transfer, \
              patch.object(self.recovery, "remote", return_value=old) as verify:
-            self.recovery.check_access([], "node02", "f"*64, "installed")
-            verify.assert_called_once_with([], "node02", "f"*64, "check", "installed")
+            def ready():
+                return None
+            self.recovery.check_access([], "node02", "f"*64, "installed", guard=ready, prior=None)
+            verify.assert_called_once_with([], "node02", "f"*64, "check", "installed", guard=ready)
             transfer.assert_called_once()
             verify.return_value = old | {"current": "mirror"}
             transfer.reset_mock()
             with self.assertRaises(Invalid):
-                self.recovery.check_access([], "node02", "f"*64, "installed")
+                self.recovery.check_access([], "node02", "f"*64, "installed", guard=ready, prior=None)
             transfer.assert_not_called()
 
     def test_new_run_preserves_previous_directories_and_rejects_name_collisions(self):
@@ -388,6 +486,11 @@ class Recovery(unittest.TestCase):
                     if path == folder and replace == "space":
                         raise Invalid("SPACE")
 
+                def authenticate(path, port, expected):
+                    self.assertEqual(expected, self.key)
+                    (path / "known_hosts").write_bytes((root / "run-install/known_hosts").read_bytes())
+                    return []
+
                 r = self.recovery
                 with (patch.object(r, "preflight", return_value=self.target),
                       patch.object(r, "load", return_value={"manifest": "b"*64}),
@@ -397,7 +500,8 @@ class Recovery(unittest.TestCase):
                       patch.object(r, "check_space", side_effect=capacity), patch.object(r, "Monitor", side_effect=monitor),
                       patch.object(r.socket, "socket") as sock,
                       patch.object(r.subprocess, "Popen", side_effect=start) as launch,
-                      patch.object(r, "authenticate", return_value=[]),
+                      patch.object(r, "authenticate", side_effect=authenticate),
+                      patch.object(r, "remote", return_value={"current": None, "previous": None}),
                       patch.object(r, "session", return_value="OK"), patch.object(r, "roundtrip") as sftp,
                       patch.object(r, "stamp", create=True, side_effect=times),
                       patch.object(r.sys, "stdout", new_callable=io.StringIO) as output):

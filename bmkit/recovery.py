@@ -16,12 +16,13 @@ import time
 
 from .doctor import KST, guest_identity
 from .lab import (FIRMWARE, check_space, confirm_metadata, copy_installed, preflight,
-                  qemu, recovery_folder)
+                  qemu, recovery_folder, verify_installed)
 from .labcheck import (authenticate, client_identity, recorded_port, roundtrip, serial_id,
                        session, verified_host_record)
 from .labguard import expected
-from .ops import remote
-from .monitor import Monitor, compare
+from .managed import VERSIONS, exclusive
+from .ops import prior_result, recovery_check, remote
+from .monitor import Monitor, compare, idle
 from .supply import check_blob, external_root
 from .validation import Invalid, evidence, load, require
 
@@ -82,19 +83,22 @@ def measure(cycle, start, ready, connected, *, requested=None):
             "within_5_minutes_after_marker": connected-ready <= 300}
 
 
-def check_access(config, node, manifest=None, runtime=None):
+def check_access(config, node, manifest, runtime, *, guard, prior):
+    guard()
     require(session(config, guest_identity(node)) == "OK", "IDENTITY")
     connected = stamp()
     checks = ('systemctl is-active --quiet ssh.service && systemctl is-active --quiet tailscaled.service'
               ' && test "$(uname -r)" = 7.0.0-31-generic'
               ' && test "$(/opt/bm/node/bin/node --version)" = v24.22.3'
               """ && test "$(codex --version)" = 'codex-cli 0.180.0' && echo OK""")
+    guard()
     require(session(config, checks) == "OK", "TOOLS")
-    if runtime is not None:
-        state = remote(config, node, manifest, "check", runtime)
-        require(state and state["current"] == runtime, "RUNTIME")
+    action = "plan" if runtime is None else "check"
+    state = remote(config, node, manifest, action, runtime, guard=guard)
+    require(state and state["current"] == runtime and (prior is None or state == prior), "RUNTIME")
+    guard()
     roundtrip(config)
-    return connected
+    return connected, state
 
 
 def clone(root, manifest):
@@ -140,7 +144,7 @@ def copy_identity(folder):
     return tuple(result)
 
 
-def boot(folder, target, fingerprint, cycle, manifest, runtime, identity):
+def boot(folder, target, fingerprint, cycle, manifest, runtime, identity, unchanged, prior):
     require(recovery_folder(folder) and type(cycle) is int and 1 <= cycle <= 3, "CYCLE")
     suffix = folder.name.removeprefix("run-recovery-")
     access = folder.parent / f"reconnect-{suffix}-{cycle}"
@@ -152,6 +156,7 @@ def boot(folder, target, fingerprint, cycle, manifest, runtime, identity):
     require(not serial.exists() and not serial.is_symlink(), "OUTPUT")
     check_blob(folder, "OVMF_CODE_4M.ms.fd", FIRMWARE["OVMF_CODE_4M.ms.fd"])
     argv = command(target, port, cycle)
+    unchanged()
     resources(folder)
     require(copy_identity(folder) == identity, "REPLACED")
     requested, requested_at = stamp()
@@ -162,6 +167,8 @@ def boot(folder, target, fingerprint, cycle, manifest, runtime, identity):
             monitor = Monitor(child)
             require(monitor.state() == "prelaunch", "QMP")
             initial = monitor.snapshot("install")
+            idle(initial, "install")
+            unchanged()
             resources(folder)
             require(copy_identity(folder) == identity, "REPLACED")
             start, started_at = stamp()
@@ -175,12 +182,22 @@ def boot(folder, target, fingerprint, cycle, manifest, runtime, identity):
                 time.sleep(1)
             ready, ready_at = stamp()
             confirm(stream, fingerprint)
+            unchanged()
             config = authenticate(access, port, fingerprint)
-            connected, connected_at = check_access(config, target["node"], manifest, runtime)
+
+            def guard():
+                unchanged()
+                key = evidence(access / "known_hosts", 4096)
+                require(verified_host_record(port, key, fingerprint) == key, "HOST_CHANGED")
+
+            (connected, connected_at), state = check_access(
+                config, target["node"], manifest, runtime, guard=guard, prior=prior)
             result = measure(cycle, start, ready, connected, requested=requested)
             result.update(requested_kst=requested_at, cont_kst=started_at,
                           marker_observed_kst=ready_at, ssh_completed_kst=connected_at,
-                          verified_runtime=runtime)
+                          verified_runtime=runtime, verified_state=state,
+                          verified_versions=dict(VERSIONS) if runtime else None, sftp=True)
+            guard()
             session(config, "sync")
             monitor.call("system_powerdown")
             end = time.monotonic() + 300
@@ -195,6 +212,7 @@ def boot(folder, target, fingerprint, cycle, manifest, runtime, identity):
             if child.poll() is None:
                 child.terminate()
                 child.wait(timeout=30)
+    guard()
     confirm(serial.read_bytes(), fingerprint)
     require(copy_identity(folder) == identity, "REPLACED")
     result["observed_kst"] = datetime.now(KST).isoformat(timespec="seconds")
@@ -212,26 +230,58 @@ def trusted_source(folder):
     return fingerprint, key
 
 
+def original_files(folder):
+    # 디스크 전체 해시는 복제 직전과 마지막 종료 후에 대조한다.
+    members = {}
+    for name in ("blank.raw", "install.comparison.json", "spent", *FIRMWARE):
+        info = (folder / name).lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_uid == os.geteuid(), "ORIGINAL")
+        members[name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return members
+
+
 def run(prepared, node, release, sha256, runtime=None):
     root = external_root(prepared)
     resources(root)
     receipt = load(root / "receipt.json", outside=True)
     target = preflight(root, receipt, node, release, sha256)
-    client_identity(root, confirm_metadata(root, receipt))
+    manifest = confirm_metadata(root, receipt)
     require(target == expected(node) and runtime in (None, "installed", "mirror"), "SCOPE")
-    resources(root)
     source = root / "run-install"
-    fingerprint, key = trusted_source(source)
-    folder = clone(root, receipt["manifest"])
-    identity = copy_identity(folder)
-    results = []
-    for cycle in (1, 2, 3):
+    with exclusive(source):
+        trusted = trusted_source(source)
+        original = original_files(source)
+        history = source / "last-operation.json"
+        saved = prior_result(history, receipt, node, release)
+        prior = json.loads(saved)["result"]["state"] if saved else None
+        require(prior is None or prior["current"] == runtime, "RUNTIME")
+
+        def unchanged():
+            require(original_files(source) == original, "ORIGINAL")
+            require(load(root / "receipt.json", outside=True) == receipt
+                    and evidence(source / "spent", 65) == (receipt["manifest"] + "\n").encode(),
+                    "PROVENANCE")
+            require(trusted_source(source) == trusted, "HOST_CHANGED")
+            require(recovery_check(source / "recovery-check.json", receipt) is None, "PENDING")
+            require(prior_result(history, receipt, node, release) == saved, "HISTORY_CHANGED")
+            client_identity(root, manifest)
+
+        unchanged()
         resources(root)
-        require(trusted_source(source) == (fingerprint, key), "HOST_CHANGED")
-        require(copy_identity(folder) == identity, "REPLACED")
-        results.append(boot(folder, target, fingerprint, cycle, receipt["manifest"], runtime, identity))
-        require(copy_identity(folder) == identity, "REPLACED")
-    require(all(row["within_5_minutes_after_marker"] for row in results), "TIMING")
+        folder = clone(root, receipt["manifest"])
+        identity = copy_identity(folder)
+        results = []
+        for cycle in (1, 2, 3):
+            unchanged()
+            resources(root)
+            require(copy_identity(folder) == identity, "REPLACED")
+            results.append(boot(folder, target, trusted[0], cycle, receipt["manifest"], runtime,
+                                identity, unchanged, prior))
+            require(copy_identity(folder) == identity, "REPLACED")
+        unchanged()
+        verify_installed(source)
+        require(all(row["within_5_minutes_after_marker"] for row in results), "TIMING")
 
 
 def main():
