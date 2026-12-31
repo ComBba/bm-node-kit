@@ -57,9 +57,15 @@ EOF
 /usr/sbin/sshd -t
 systemctl enable ssh.service
 echo BM_LATE_TOOLS
+# 빌드 측 umask와 무관하게 검증된 공개 아카이브 하나만 읽을 수 있게 만든다.
+mirror=/opt/bm/node-v24.22.3-linux-x64.tar.gz
+archive=node/v24.22.3/node-v24.22.3-linux-x64.tar.gz
+if [[ -e "$mirror" || -L "$mirror" ]]; then exit 1; fi
+(umask 022; set -C; cat "$archive" > "$mirror")
+cmp "$archive" "$mirror"
 mkdir /opt/bm/codex /opt/bm/node
 tar -xzf codex/codex-package-x86_64-unknown-linux-musl.tar.gz -C /opt/bm/codex
-tar -xzf node/v24.22.3/node-v24.22.3-linux-x64.tar.gz -C /opt/bm/node --strip-components=1
+tar -xzf "$mirror" -C /opt/bm/node --strip-components=1
 ln -s /opt/bm/codex/bin/codex /usr/local/bin/codex
 test "$(codex --version)" = "codex-cli 0.180.0"
 test "$(/opt/bm/node/bin/node --version)" = v24.22.3

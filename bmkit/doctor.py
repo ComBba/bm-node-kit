@@ -239,7 +239,7 @@ def commands(release):
         "home_exec": """d=$(mktemp -d "$HOME/.bm-probe.XXXXXXXX") || exit 1
 trap 'rm -f "$d/test"; rmdir "$d"' EXIT
 cp /usr/bin/true "$d/test" && "$d/test" """,
-        "node_mirror": (f"printf '%s\\n' '{digest}  /opt/bm/kit/{path}' | sha256sum --status -c -"
+        "node_mirror": (f"printf '%s\\n' '{digest}  /opt/bm/{NODE}' | sha256sum --status -c -"
                          ' && test "$(/opt/bm/node/bin/node --version)" = v24.22.3'),
         "vpn_service": ('test "$(tailscale version | head -1)" = 1.106.6'
                         " && systemctl is-enabled --quiet tailscaled.service"

@@ -235,6 +235,40 @@ class Media(unittest.TestCase):
         self.assertIn("user=bluemango,", first)
         self.assertLess(first.index("installed_home"), first.index("BM_FIRSTBOOT_PRELOGIN"))
 
+    def test_private_build_exposes_only_verified_node_archive_without_replacement(self):
+        from bmkit import doctor, managed
+        from bmkit.supply import NODE
+        late = (self.make.ROOT / "builder/late.sh").read_text()
+        dest = Path("/opt/bm") / NODE
+        self.assertEqual(managed.MIRROR, dest)
+        self.assertIn(str(dest), doctor.commands("noble-r9700-v1")["node_mirror"])
+        self.assertLess(late.index("sha256sum --quiet -c files.sha256"), late.index("mirror="))
+        code = late[late.index("mirror="):late.index("mkdir /opt/bm/codex")]
+        self.assertIn(str(dest), code)
+        kit = self.root / "kit"
+        source = kit / "node/v24.22.3" / NODE
+        source.parent.mkdir(mode=0o700, parents=True)
+        source.write_bytes(b"synthetic archive")
+        before = source.stat().st_mode, kit.stat().st_mode
+        target = self.root / NODE
+
+        def handoff():
+            return subprocess.run(["bash", "-ec", 'umask 077\n' + code.replace(str(dest), '"$1"'),
+                                   "test", str(target)], cwd=kit, capture_output=True).returncode
+
+        self.assertEqual(handoff(), 0)
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(before, (source.stat().st_mode, kit.stat().st_mode))
+        target.write_bytes(b"keep")
+        self.assertNotEqual(handoff(), 0)
+        self.assertEqual(target.read_bytes(), b"keep")
+        target.rename(self.root / "saved")
+        target.symlink_to(self.root / "missing")
+        self.assertNotEqual(handoff(), 0)
+        self.assertTrue(target.is_symlink())
+        self.assertFalse(target.exists())
+
     def test_home_check_is_read_only_even_on_repetition_and_conflicts(self):
         import pwd
         from types import SimpleNamespace

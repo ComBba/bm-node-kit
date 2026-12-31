@@ -23,7 +23,7 @@ NODE_SIZE = 126891984
 NODE_ARCHIVE = "061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2"
 NODE_PATH = Path("/opt/bm/node/bin/node")
 CODEX_PATH = Path("/opt/bm/codex/bin/codex")
-MIRROR = Path("/opt/bm/kit/node/v24.22.3/node-v24.22.3-linux-x64.tar.gz")
+MIRROR = Path("/opt/bm/node-v24.22.3-linux-x64.tar.gz")
 
 
 REASONS = {"QUEUE", "STALE", "PENDING", "JOURNAL", "DIGEST", "VERSION", "LAB_ONLY",
