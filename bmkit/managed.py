@@ -190,13 +190,15 @@ def switch(root, target):
     sync_dir(root)
 
 
-def recover(root, manifest):
+def recover(root, manifest, *, rollback_from=None):
     pending = root / "pending.json"
     if not pending.exists() and not pending.is_symlink():
         return
     journal = load(pending, manifest)
     check(isinstance(journal, dict) and set(journal) == {"old", "new"}, "JOURNAL")
     old, new = validate(journal["old"]), validate(journal["new"])
+    if rollback_from is not None:
+        check(old == validate(rollback_from) and new["current"] == old["previous"], "JOURNAL")
     state = validate(load(root / "state.json", manifest))
     check(new["current"] in PROFILES and new["current"] != old["current"]
           and new["previous"] == old["current"] and state in (old, new)
@@ -399,7 +401,7 @@ def execute(request):
         with exclusive(root):
             check(pending.exists(), "NO_PENDING")
             drained(root)
-            recover(root, manifest)
+            recover(root, manifest, rollback_from=request.get("before"))
             return {"state": inspect(root, manifest)}
     state = change(root, manifest, command, request["runtime"], request["before"], follow_up)
     return {"state": state}

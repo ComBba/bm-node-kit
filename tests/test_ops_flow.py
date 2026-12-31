@@ -414,3 +414,117 @@ class Workflow(unittest.TestCase):
         with patch.object(ops, "remote", return_value=None) as exchange:
             self.assertIn("[RECOVERY_CHANGED]", self.cli("rollback", expected=2))
             self.assertEqual([c.args[3] for c in exchange.call_args_list], ["plan"])
+
+    def pair(self):
+        for profile in ("installed", "mirror"):
+            self.cli("prepare", profile)
+            self.cli("apply", profile)
+
+    def lost_rollback(self, reason="REMOTE", *, dispatched=True):
+        self.pair()
+
+        def lost(*args, **kwargs):
+            if args[3] != "rollback":
+                return self.exchange(*args, **kwargs)
+            if dispatched:
+                self.exchange(*args, **kwargs)
+            raise ops.Invalid(reason)
+
+        with patch.object(ops, "remote", side_effect=lost):
+            return self.cli("rollback", expected=2)
+
+    def test_rollback_ack_loss_never_reverses_a_committed_restore(self):
+        message = self.lost_rollback()
+        self.assertEqual(managed.pointer(self.root), "installed")
+        saved = self.stamp(self.root / "state.json")
+        self.assertEqual(self.cli("rollback")["state"]["current"], "installed")
+        self.assertEqual(self.stamp(self.root / "state.json"), saved)
+        for word in ("REMOTE", "plan", "doctor"):
+            self.assertIn(word, message)
+
+    def test_timeout_after_commit_is_bound_to_the_restored_pair(self):
+        message = self.lost_rollback("REMOTE_TIMEOUT")
+        self.assertIn("plan", message)
+        plan = self.cli("plan", "mirror")
+        self.assertTrue(plan["recovery_check_required"])
+        self.assertEqual(plan["rollback_target"], "installed")
+        with patch.object(managed, "switch", side_effect=AssertionError("switched")):
+            for _ in range(2):
+                result = self.cli("rollback")
+                self.assertEqual(result["action"], "rollback")
+                self.assertEqual(result["state"], {"current": "installed", "previous": "mirror"})
+        # 반대 방향 전환은 목표를 명시한 새 제안으로만 요청한다.
+        self.cli("prepare", "mirror")
+        self.assertEqual(self.cli("apply", "mirror")["state"]["current"], "mirror")
+
+    def test_rollback_not_sent_confirms_original_without_claiming_restore(self):
+        self.lost_rollback(dispatched=False)
+        with patch.object(managed, "switch", side_effect=AssertionError("switched")):
+            result = self.cli("rollback")
+        self.assertEqual(result["action"], "recover")
+        self.assertEqual(result["state"]["current"], "mirror")
+        self.assertEqual(self.cli("rollback")["state"]["current"], "installed")
+
+    def test_rollback_history_failure_after_commit_does_not_toggle(self):
+        self.pair()
+
+        def broken(path, data):
+            if path == self.history:
+                raise OSError("full")
+            doctor.atomic(path, data)
+
+        with patch.object(ops, "atomic", side_effect=broken):
+            message = self.cli("rollback", expected=2)
+        self.assertIn("[RESULT_NOT_RECORDED]", message)
+        self.assertEqual(self.cli("rollback")["state"]["current"], "installed")
+        self.assertIn("doctor", message)
+
+    def test_rollback_marker_directory_sync_failure_after_replace(self):
+        self.pair()
+
+        def fail_after_clear(path, data):
+            doctor.atomic(path, data)
+            if json.loads(data)["result"] == {"recheck": None}:
+                raise OSError("sync")
+
+        with patch.object(ops, "atomic", side_effect=fail_after_clear):
+            self.assertIn("[RESULT_NOT_RECORDED]", self.cli("rollback", expected=2))
+        self.assertEqual(self.cli("rollback")["state"]["current"], "installed")
+
+    def test_rollback_retry_rejects_changed_backup_and_keeps_evidence(self):
+        self.lost_rollback()
+        saved = self.stamp(self.history)
+        changed = {"current": "installed", "previous": None}
+        managed.persist(self.root / "state.json", self.record["manifest"], changed)
+        self.assertIn("[RECOVERY_CHANGED]", self.cli("rollback", expected=2))
+        self.assertEqual(self.stamp(self.history), saved)
+        self.assertEqual(managed.inspect(self.root, self.record["manifest"]), changed)
+
+    def test_interrupted_rollback_matches_only_its_own_guest_journal(self):
+        self.pair()
+        before = managed.inspect(self.root, self.record["manifest"])
+        goal = {"current": "installed", "previous": "mirror"}
+        pending = self.root / "pending.json"
+
+        def interrupted(*args, **kwargs):
+            if args[3] != "rollback":
+                return self.exchange(*args, **kwargs)
+            managed.persist(pending, self.record["manifest"], {"old": before, "new": goal})
+            managed.switch(self.root, goal["current"])
+            raise TimeoutError
+
+        with patch.object(ops, "remote", side_effect=interrupted):
+            self.assertIn("doctor", self.cli("rollback", expected=2))
+        managed.persist(pending, self.record["manifest"], {"old": goal, "new": before})
+        keep = self.stamp(pending)
+        self.cli("rollback", expected=2)
+        self.assertEqual(self.stamp(pending), keep)
+        managed.persist(pending, self.record["manifest"], {"old": before, "new": goal})
+        self.assertEqual(self.cli("rollback")["state"], before)
+        self.assertEqual(managed.pointer(self.root), "mirror")
+
+    def test_request_must_be_durable_before_guest_rollback(self):
+        self.pair()
+        with patch.object(ops, "atomic", side_effect=OSError("full")):
+            self.cli("rollback", expected=2)
+        self.assertEqual(managed.pointer(self.root), "mirror")

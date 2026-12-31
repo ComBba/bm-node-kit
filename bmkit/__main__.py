@@ -96,14 +96,16 @@ def main():
     try:
         value, code = execute()
     except Invalid as exc:
-        if str(exc) == "RECOVERY":
-            print("복구 후 새 연결 미확인 [RECOVERY] · rollback을 바로 반복하지 마세요. "
+        if str(exc) in {"RECOVERY", "RECOVERY_CHANGED", "RECOVERY_RECORD", "REMOTE",
+                        "REMOTE_TIMEOUT", "RESULT_NOT_RECORDED", "JOURNAL", "HISTORY_CHANGED"}:
+            print(f"확정 상태 확인 필요 [{exc}] · rollback을 바로 반복하지 마세요. "
                   "같은 설치의 plan과 doctor로 확정 경로와 접속을 먼저 확인하세요.", file=sys.stderr)
             return 2
         print(f"입력 거부 [{exc}]", file=sys.stderr)
         return 2
     except RemoteError as exc:
-        print(f"원격 작업 중단 [{exc}]", file=sys.stderr)
+        print(f"원격 작업 중단 [{exc}] · rollback을 반복하기 전에 plan과 doctor를 확인하세요.",
+              file=sys.stderr)
         return 2
     except subprocess.SubprocessError:
         print("준비 중단 [BUILDER]", file=sys.stderr)
