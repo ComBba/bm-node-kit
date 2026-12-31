@@ -413,3 +413,78 @@ class Doctor(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertEqual(result["checks"]["host_id"]["reason"], reason)
                 call.assert_not_called()
+
+    def test_mid_diagnosis_identity_change_stops_all_later_sessions_and_keeps_history(self):
+        path = self.preparation()
+        good, _ = self.ops.report(self.node, self.success, {}, self.now)
+        self.ops.save(path, self.manifest, good)
+        before = path.read_bytes(), path.stat().st_ino
+        stages = ["fresh_ssh", *self.ops.commands("noble-r9700-v1"), "workdir",
+                  "vpn_unregistered", "sftp", "forwarding"]
+        self.assertEqual(set(stages), self.ops.PROBES.keys() - {"host_id"})
+        message = b"synthetic-private-detail\nHost key verification failed.\r\n"
+        for index, name in enumerate(stages):
+            calls = []
+
+            def run(args, **kwargs):
+                stage = stages[len(calls)]
+                calls.append(stage)
+                self.assertEqual(args[0], "sftp" if stage == "sftp" else "ssh")
+                self.assertEqual("-W" in args, stage == "forwarding")
+                self.assertEqual(args[-1] == self.ops.WORKDIR, stage == "workdir")
+                if stage == name:
+                    # SFTP는 원인이 출력된 뒤 종료 문구가 뒤따를 수 있다.
+                    detail = message + (b"Connection closed.\n" if args[0] == "sftp" else b"")
+                    failed = subprocess.CompletedProcess(args, 1 if args[0] == "sftp" else 255,
+                                                         b"", detail)
+                    if kwargs.get("check"):
+                        failed.check_returncode()
+                    return failed
+                if args[0] == "sftp":
+                    root = Path(kwargs["cwd"])
+                    (root / "output").write_bytes((root / "input").read_bytes())
+                output = b"NeedsLogin" if "tailscale status" in args[-1] else b"OK"
+                return subprocess.CompletedProcess(args, 0, output)
+
+            with self.subTest(name=name), patch.object(self.ops, "preflight"), \
+                 patch.object(self.ops, "connect", return_value=[]), patch.object(subprocess, "run",
+                 side_effect=run):
+                result, status = self.diagnose()
+                self.assertEqual(calls, stages[:index+1])
+                self.assertEqual(status, 1)
+                for failure in ("host_id", name):
+                    self.assertEqual(result["checks"][failure]["status"], "FAIL")
+                    self.assertEqual(result["checks"][failure]["reason"], "HOST_KEY_MISMATCH")
+                for skipped in stages[index+1:]:
+                    self.assertEqual(result["checks"][skipped]["status"], "NOT_RUN")
+                self.assertNotIn("synthetic-private", json.dumps(result))
+                self.assertEqual((path.read_bytes(), path.stat().st_ino), before)
+
+    def test_nonidentity_command_failure_does_not_suppress_independent_probes(self):
+        self.preparation()
+        def command(config, text):
+            if "ssh.service" in text:
+                raise subprocess.CalledProcessError(1, "ssh", stderr=b"service inactive")
+            return "NeedsLogin" if "tailscale status" in text else "OK"
+
+        with patch.object(self.ops, "preflight"), patch.object(self.ops, "connect", return_value=[]), \
+             patch.object(self.ops, "session", side_effect=command), \
+             patch.object(self.ops, "roundtrip", return_value=None), \
+             patch.object(self.ops, "forwarding", return_value=True):
+            result, status = self.diagnose()
+            self.assertEqual(status, 1)
+            self.assertEqual(result["checks"]["ssh_service"]["reason"], "CHECK_SSH")
+            for key in ("host_id", "codex", "sftp", "forwarding"):
+                self.assertEqual(result["checks"][key]["status"], "PASS")
+
+    def test_key_warning_and_trailing_sftp_message_do_not_hide_identity_change(self):
+        for detail in (b"ssh: Host key verification failed.\r\nConnection closed.\r\n",
+                       b"WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n",
+                       "Host key verification failed.\n"):
+            with self.subTest(detail=detail):
+                err = subprocess.CalledProcessError(255, "ssh", stderr=detail)
+                self.assertEqual(self.ops.connection_error(err), "HOST_KEY_MISMATCH")
+        bad = self.success | {"sftp": False}
+        for failures in ({"sftp": "private"}, {"fresh_ssh": "NETWORK"}, ["sftp"]):
+            with self.subTest(failures=failures), self.assertRaises(Invalid):
+                self.ops.report(self.node, bad, {}, self.now, failures)

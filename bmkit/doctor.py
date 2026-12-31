@@ -88,12 +88,18 @@ def connection_error(error):
     if isinstance(error, subprocess.CalledProcessError):
         if scan_error(error):
             return "KEYSCAN_FAILED"
-        if error.returncode == 255 and isinstance(error.stderr, bytes):
-            last = error.stderr.rstrip().split(b"\n")[-1]
+        detail = error.stderr
+        if isinstance(detail, str):
+            detail = detail.encode(errors="replace")
+        if not isinstance(detail, bytes):
+            return None
+        # SFTP는 신원 오류 뒤에 연결 종료를 추가로 출력할 수 있다.
+        if b"Host key verification failed." in detail or b"REMOTE HOST IDENTIFICATION HAS CHANGED!" in detail:
+            return "HOST_KEY_MISMATCH"
+        if error.returncode == 255:
+            last = detail.rstrip().split(b"\n")[-1]
             if last.endswith(b"Permission denied (publickey)."):
                 return "SSH_AUTH"
-            if last.endswith(b"Host key verification failed."):
-                return "HOST_KEY_MISMATCH"
             if last.endswith((b"Network is unreachable", b"No route to host", b"Connection refused")):
                 return "NETWORK"
             if last.endswith(b"Connection timed out"):
@@ -101,7 +107,7 @@ def connection_error(error):
     return None
 
 
-def report(node, results, previous, now, failure=None):
+def report(node, results, previous, now, failures=None):
     hardware = expected(node)
     timestamp(now)
     require(set(results) <= PROBES.keys() and "host_id" in results
@@ -110,18 +116,23 @@ def report(node, results, previous, now, failure=None):
             and (results.get("fresh_ssh") or results.keys() <= {"host_id", "fresh_ssh"}), "PROBES")
     require(set(previous) <= PROBES.keys()
             and all(timestamp(value) <= now for value in previous.values()), "HISTORY")
-    require(failure is None or (failure in CONNECTION_ERRORS and (
-        not results["host_id"] or results.get("fresh_ssh") is False)), "CONNECTION")
+    if failures is None:
+        failures = {}
+    require(isinstance(failures, dict)
+            and all(results.get(k) is False and isinstance(v, str) and v in CONNECTION_ERRORS
+                    for k, v in failures.items()), "CONNECTION")
+    changed = "HOST_KEY_MISMATCH" in failures.values()
     checks = {}
     for key, reason in PROBES.items():
         value = results.get(key)
+        reason = failures.get(key, reason)
+        if key == "host_id" and changed:
+            value, reason = False, "HOST_KEY_MISMATCH"
         status = "NOT_RUN" if value is None else "PASS" if value else "FAIL"
-        if key in {"host_id", "fresh_ssh"} and value is False and failure:
-            reason = failure
         if key == "workdir" and key in results and value is None:
             status, reason = "BLOCKED", "PROJECT_REQUIRED"
         checks[key] = {"status": status, "reason": "OK" if value else reason,
-                       "last_ok_kst": now if value else previous.get(key)}
+                       "last_ok_kst": now if value and not changed else previous.get(key)}
     for key, reason in BLOCKERS.items():
         checks[key] = {"status": "BLOCKED", "reason": reason, "last_ok_kst": None}
     passed = set(results) == PROBES.keys() and False not in results.values()
@@ -184,7 +195,8 @@ def forwarding(config):
     # 이 가상 머신의 SSH 서비스에 한정한다. 호스트에는 수신 포트를 열지 않는다.
     result = subprocess.run(["ssh", *config, "-W", "127.0.0.1:22", DEST],
                             input=b"", capture_output=True, timeout=30)
-    return result.returncode == 0 and result.stdout.startswith(b"SSH-2.0-OpenSSH_")
+    result.check_returncode()
+    return result.stdout.startswith(b"SSH-2.0-OpenSSH_")
 
 
 def commands(release):
@@ -207,11 +219,22 @@ cp /usr/bin/true "$d/test" && "$d/test" """,
     }
 
 
-def attempt(call):
-    try:
-        return call() is True
-    except ERRORS:
-        return False
+def checks(config, node, release):
+    # 다음 검사는 앞선 연결에서 신원 오류가 없을 때만 꺼낸다.
+    yield "fresh_ssh", lambda: session(config, guest_identity(node)) == "OK"
+    for name, command in commands(release).items():
+        yield name, lambda cmd=command: session(config, cmd + " && echo OK") == "OK"
+
+    def workspace():
+        work = session(config, WORKDIR)
+        return None if work == "MISSING" else work == "OK"
+
+    yield "workdir", workspace
+    state = """tailscale status --json | python3 -IB -c 'import json,sys
+print(json.load(sys.stdin)["BackendState"])'"""
+    yield "vpn_unregistered", lambda: session(config, state) == "NeedsLogin"
+    yield "sftp", lambda: roundtrip(config) is None
+    yield "forwarding", lambda: forwarding(config) is True
 
 
 def probe(prepared, node, release, sha256):
@@ -221,28 +244,24 @@ def probe(prepared, node, release, sha256):
         # connect의 나머지 단계는 로컬 영수증·직렬 기록·키 쌍을 점검한다.
         if scan_error(exc) or (isinstance(exc, Invalid)
                                and str(exc) in {"HOST_ID", "HOST_CHANGED", "HOST_KEY"}):
-            return {"host_id": False}, connection_error(exc)
+            reason = connection_error(exc)
+            return {"host_id": False}, {"host_id": reason} if reason else {}
         raise Invalid("LOCAL_EVIDENCE") from exc
-    try:
-        valid = session(config, guest_identity(node)) == "OK"
-    except ERRORS as exc:
-        return {"host_id": True, "fresh_ssh": False}, connection_error(exc)
-    results = {"host_id": True, "fresh_ssh": valid}
-    if not valid:
-        return results, None
-    for name, command in commands(release).items():
-        results[name] = attempt(lambda: session(config, command + " && echo OK") == "OK")
-    try:
-        work = session(config, WORKDIR)
-        results["workdir"] = None if work == "MISSING" else work == "OK"
-    except ERRORS:
-        results["workdir"] = False
-    state = """tailscale status --json | python3 -IB -c 'import json,sys
-print(json.load(sys.stdin)["BackendState"])'"""
-    results["vpn_unregistered"] = attempt(lambda: session(config, state) == "NeedsLogin")
-    results["sftp"] = attempt(lambda: roundtrip(config) is None)
-    results["forwarding"] = attempt(lambda: forwarding(config))
-    return results, None
+
+    results, failures = {"host_id": True}, {}
+    for name, check in checks(config, node, release):
+        try:
+            results[name] = check()
+        except ERRORS as exc:
+            results[name] = False
+            reason = connection_error(exc)
+            if reason:
+                failures[name] = reason
+            if reason == "HOST_KEY_MISMATCH":
+                break
+        if name == "fresh_ssh" and not results[name]:
+            break
+    return results, failures
 
 
 def doctor(prepared, node, release, sha256):
@@ -260,11 +279,12 @@ def doctor(prepared, node, release, sha256):
         except BlockingIOError as exc:
             raise Invalid("DOCTOR_BUSY") from exc
         previous = history(path, manifest)
-        results, failure = probe(root, node, release, sha256)
+        results, failures = probe(root, node, release, sha256)
         now = datetime.now(KST).isoformat(timespec="seconds")
-        result, status = report(node, results, previous, now, failure)
+        result, status = report(node, results, previous, now, failures)
         require(history(path, manifest) == previous, "HISTORY_CHANGED")
-        save(path, manifest, result)
+        if result["checks"]["host_id"]["status"] == "PASS":
+            save(path, manifest, result)
         return result, status
     finally:
         os.close(lock)
