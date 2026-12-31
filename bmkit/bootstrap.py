@@ -1,7 +1,9 @@
 """공개 계획 예제만 가상 node02 전용 경로에 전송한다."""
 
 import argparse
+from contextlib import suppress
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -108,6 +110,10 @@ def main(argv=None):
             return 0
         except OSError:
             phase = "OUTPUT_FAILED"
+            # 종료 때 같은 버퍼를 다시 내보내면 단계 안내 뒤에 예외가 붙고 120으로 끝난다.
+            if sys.stdout is sys.__stdout__:
+                with suppress(OSError, ValueError), open(os.devnull, "wb") as sink:
+                    os.dup2(sink.fileno(), sys.stdout.fileno())
     messages = {
         "OUTPUT_FAILED": "확인 결과 출력에 실패했습니다. doctor부터 확인하세요.",
         "BEFORE_SEND": "배치 요청 전 중단 · 입력과 신원을 확인하세요.",

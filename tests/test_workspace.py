@@ -423,6 +423,22 @@ class Controller(unittest.TestCase):
             self.assertEqual(b.main(["--lab", "--prepared", ".", "--sha256", "a"*64]), 2)
             self.assertIn("[OUTPUT_FAILED]", err.getvalue())
 
+    def test_closed_pipe_preserves_exit_and_only_reports_the_phase(self):
+        import sys
+        script = """
+from bmkit import bootstrap
+bootstrap.run = lambda *args: {"action": "CREATED"}
+raise SystemExit(bootstrap.main(["--lab", "--prepared", ".", "--sha256", "example"]))
+"""
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as sink:
+            result = subprocess.run([sys.executable, "-B", "-c", script],
+                                    stdout=sink, stderr=subprocess.PIPE, timeout=15)
+        self.assertEqual(result.returncode, 2)
+        self.assertTrue(result.stderr.startswith(b"[OUTPUT_FAILED]"))
+        self.assertEqual(len(result.stderr.splitlines()), 1)
+
     def test_argument_error_omits_the_value(self):
         import io
         import sys
