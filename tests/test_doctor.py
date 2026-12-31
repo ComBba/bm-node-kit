@@ -53,7 +53,7 @@ class Doctor(unittest.TestCase):
         marker = "private-synthetic-response"
         with patch.object(self.ops, "connect", side_effect=Invalid(marker)), \
              patch.object(self.ops, "session") as remote, patch.object(self.ops, "roundtrip") as copy:
-            results = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "0"*64)
+            results, _ = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "0"*64)
             remote.assert_not_called()
             copy.assert_not_called()
         report, status = self.ops.report(self.node, results, {}, self.now)
@@ -67,7 +67,7 @@ class Doctor(unittest.TestCase):
         with patch.object(self.ops, "connect", return_value=[]), \
              patch.object(self.ops, "session", return_value="other") as remote, \
              patch.object(self.ops, "roundtrip") as copy, patch.object(self.ops, "forwarding") as tunnel:
-            results = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "0"*64)
+            results, _ = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "0"*64)
             self.assertEqual(results, {"host_id": True, "fresh_ssh": False})
             self.assertEqual(remote.call_count, 1)
             copy.assert_not_called()
@@ -83,7 +83,7 @@ class Doctor(unittest.TestCase):
              patch.object(self.ops, "session", side_effect=answer), \
              patch.object(self.ops, "roundtrip", side_effect=subprocess.TimeoutExpired("private", 1)), \
              patch.object(self.ops, "forwarding", return_value=True):
-            values = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "0"*64)
+            values, _ = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "0"*64)
         self.assertFalse(values["sftp"])
         self.assertTrue(values["vpn_service"])
         self.assertTrue(values["node_mirror"])
@@ -134,7 +134,7 @@ class Doctor(unittest.TestCase):
             with self.subTest(backend=backend), patch.object(self.ops, "connect", return_value=[]), \
                  patch.object(self.ops, "session", side_effect=answer) as remote, \
                  patch.object(self.ops, "roundtrip"), patch.object(self.ops, "forwarding", return_value=True):
-                values = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "a"*64)
+                values, _ = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "a"*64)
                 self.assertIs(values["vpn_unregistered"], expected)
                 self.assertNotIn("private", json.dumps(values))
                 calls = [call.args[1] for call in remote.call_args_list]
@@ -221,8 +221,151 @@ class Doctor(unittest.TestCase):
                  patch.object(self.ops, "session", side_effect=execute), \
                  patch.object(self.ops, "roundtrip", return_value=None), \
                  patch.object(self.ops, "forwarding", return_value=True):
-                facts = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "a"*64)
+                facts, _ = self.ops.probe(self.folder, self.node, "noble-r9700-v1", "a"*64)
                 report, actual = self.ops.report(self.node, facts, {}, self.now)
                 self.assertEqual(report["checks"]["workdir"]["status"], expected)
                 self.assertEqual(report["checks"]["codex"]["status"], "PASS")
                 self.assertEqual(actual, code)
+
+    def preparation(self):
+        folder = self.folder / "run-install"
+        folder.mkdir()
+        (self.folder / "receipt.json").write_text(json.dumps({"manifest": self.manifest}))
+        return folder / "last-good.json"
+
+    def diagnose(self):
+        return self.ops.doctor(self.folder, self.node, "noble-r9700-v1", "a"*64)
+
+    def test_connectivity_failure_classes_and_auth_recovery_use_new_sessions(self):
+        from bmkit.labcheck import DEST, options
+        path = self.preparation()
+        earlier = "2025-07-01T07:00:00+09:00"
+        self.ops.save(path, self.manifest, self.ops.report(self.node, self.success, {}, earlier)[0])
+        config = options(path.parent, 23234)
+        marker = "private-synthetic-detail"
+
+        def failed(message):
+            return subprocess.CalledProcessError(255, "ssh", stderr=(marker + "\n" + message).encode())
+
+        for cause, reason in ((failed("Permission denied (publickey)."), "SSH_AUTH"),
+                              (failed("Network is unreachable"), "NETWORK"),
+                              (failed("Host key verification failed."), "HOST_KEY_MISMATCH"),
+                              (subprocess.TimeoutExpired(marker, 9), "SSH_TIMEOUT"),
+                              (failed(marker), "CHECK_GUEST")):
+            before = path.read_bytes()
+            with self.subTest(reason=reason), patch.object(self.ops, "preflight"), \
+                 patch.object(self.ops, "connect", return_value=config), \
+                 patch.object(subprocess, "run", side_effect=cause) as invoke:
+                result, code = self.diagnose()
+                self.assertEqual(code, 1)
+                self.assertEqual(result["checks"]["fresh_ssh"], {
+                    "status": "FAIL", "reason": reason, "last_ok_kst": earlier})
+                self.assertNotIn(marker, json.dumps(result))
+                self.assertEqual(result["checks"]["sftp"]["status"], "NOT_RUN")
+                self.assertEqual(invoke.call_count, 1)
+                args = invoke.call_args.args[0]
+                self.assertEqual(args[:-1], ["ssh", *config, "-T", DEST])
+                for setting in ("StrictHostKeyChecking=yes", "ControlMaster=no", "ControlPath=none",
+                                "ForwardAgent=no", "IdentityAgent=none", "BatchMode=yes"):
+                    self.assertIn(setting, args)
+                self.assertNotIn(marker.encode(), path.read_bytes())
+                self.assertEqual(json.loads(before)["success"]["sftp"],
+                                 self.ops.history(path, self.manifest)["sftp"])
+
+        def answer(args, **kwargs):
+            self.assertEqual(args[:-1], ["ssh", *config, "-T", DEST])
+            data = b"NeedsLogin" if "tailscale status" in args[-1] else b"OK"
+            return subprocess.CompletedProcess(args, 0, data)
+        with patch.object(self.ops, "preflight"), patch.object(self.ops, "connect", return_value=config), \
+             patch.object(subprocess, "run", side_effect=answer) as invoke, \
+             patch.object(self.ops, "roundtrip", return_value=None), \
+             patch.object(self.ops, "forwarding", return_value=True):
+            report, code = self.diagnose()
+            self.assertEqual(code, 3)
+            self.assertGreater(invoke.call_count, 1)
+            self.assertEqual(report["checks"]["fresh_ssh"]["status"], "PASS")
+            self.assertGreater(self.ops.history(path, self.manifest)["fresh_ssh"], earlier)
+
+    def test_host_key_change_stops_before_any_remote_operation(self):
+        path = self.preparation()
+        with patch.object(self.ops, "preflight"), patch.object(self.ops, "connect",
+             side_effect=Invalid("HOST_ID")), patch.object(subprocess, "run") as remote:
+            report, code = self.diagnose()
+            remote.assert_not_called()
+            self.assertEqual(code, 1)
+            self.assertEqual(report["checks"]["host_id"]["reason"], "HOST_KEY_MISMATCH")
+            self.assertEqual(report["checks"]["fresh_ssh"]["status"], "NOT_RUN")
+            self.assertEqual(self.ops.history(path, self.manifest), {})
+
+    def test_updated_history_during_probe_stops_before_replacement(self):
+        path = self.preparation()
+        changed = json.dumps({"manifest": "b"*64, "success": {}})
+        def connect(*args):
+            path.write_text(changed)
+            raise Invalid("HOST_ID")
+        with patch.object(self.ops, "preflight"), patch.object(self.ops, "connect", side_effect=connect):
+            with self.assertRaises(Invalid):
+                self.diagnose()
+        self.assertEqual(path.read_text(), changed)
+
+    def test_busy_diagnosis_stops_without_outbound_attempt_or_history(self):
+        import fcntl
+        import os
+        path = self.preparation()
+        lock = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with patch.object(self.ops, "preflight"), patch.object(self.ops, "connect",
+             side_effect=Invalid("HOST_ID")) as start:
+            with self.assertRaisesRegex(Invalid, "DOCTOR_BUSY"):
+                self.diagnose()
+            start.assert_not_called()
+        self.assertFalse(path.exists())
+
+    def test_ssh_and_sftp_share_serial_trust_and_ignore_missing_gpu_and_queue(self):
+        import base64
+        import hashlib
+        from bmkit.labcheck import DEST, authenticate, options
+        path = self.preparation()
+        config = options(path.parent, 23234)
+        raw = b"synthetic-host"
+        row = b"[127.0.0.1]:23234 ssh-ed25519 " + base64.b64encode(raw) + b"\n"
+        fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
+        transfers = []
+
+        def connect(*args):
+            return authenticate(path.parent, 23234, fingerprint)
+
+        def respond(args, **kwargs):
+            if args[0] == "ssh-keyscan":
+                return subprocess.CompletedProcess(args, 0, row)
+            self.assertEqual((path.parent / "known_hosts").read_bytes(), row)
+            self.assertEqual(args[1:len(config)+1], config)
+            if args[0] == "sftp":
+                self.assertEqual(args[-3:], ["-b", "-", DEST])
+                source = (Path(kwargs["cwd"]) / "input").read_bytes()
+                transfers.append(len(source))
+                (Path(kwargs["cwd"]) / "output").write_bytes(source if len(transfers) == 1 else b"bad")
+                return subprocess.CompletedProcess(args, 0)
+            self.assertEqual(args[0], "ssh")
+            if "-W" in args:
+                return subprocess.CompletedProcess(args, 0, b"SSH-2.0-OpenSSH_test")
+            self.assertEqual(args[-2], DEST)
+            self.assertNotRegex(args[-1], "rocm|gpu|queue|worker")
+            data = b"NeedsLogin" if "tailscale status" in args[-1] else b"OK"
+            return subprocess.CompletedProcess(args, 0, data)
+
+        with patch.object(self.ops, "preflight"), patch.object(self.ops, "connect", side_effect=connect), \
+             patch.object(subprocess, "run", side_effect=respond):
+            first, code = self.diagnose()
+            self.assertEqual(code, 3)
+            self.assertEqual(first["checks"]["sftp"]["status"], "PASS")
+            second, code = self.diagnose()
+            self.assertEqual(code, 1)
+            self.assertEqual(second["checks"]["sftp"]["status"], "FAIL")
+            self.assertEqual(second["checks"]["sftp"]["last_ok_kst"], first["observed_kst"])
+            self.assertEqual(transfers, [16384, 16384])
+            for name in ("fresh_ssh", "codex", "forwarding"):
+                self.assertEqual(second["checks"][name]["status"], "PASS")
+            for name in ("gpu", "queue"):
+                self.assertEqual(second["checks"][name]["status"], "BLOCKED")

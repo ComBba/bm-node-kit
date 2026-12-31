@@ -1,6 +1,7 @@
 """이미 검증한 가상 설치 한 건의 상태만 확인한다. 계정·호스트 등록은 제공하지 않는다."""
 
 from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from .lab import preflight
 from .labcheck import DEST, connect, roundtrip, session
 from .labguard import expected
 from .supply import external_root, release_files, NODE
-from .validation import load, require
+from .validation import Invalid, load, require
 
 
 KST = timezone(timedelta(hours=9))
@@ -66,7 +67,34 @@ def timestamp(value):
     return value
 
 
-def report(node, results, previous, now):
+CONNECTION_ERRORS = {"SSH_TIMEOUT", "NETWORK", "SSH_AUTH", "HOST_KEY_MISMATCH", "KEYSCAN_FAILED"}
+
+
+def connection_error(error):
+    # 원문과 키, 호스트명을 노출하지 않는다. 인식한 진단도 신뢰 판정에는 쓰지 않는다.
+    if isinstance(error, Invalid) and str(error) in {"HOST_ID", "HOST_CHANGED"}:
+        return "HOST_KEY_MISMATCH"
+    if isinstance(error, (subprocess.TimeoutExpired, TimeoutError)):
+        return "SSH_TIMEOUT"
+    if isinstance(error, ConnectionError):
+        return "NETWORK"
+    if isinstance(error, subprocess.CalledProcessError):
+        if isinstance(error.cmd, list) and error.cmd[:1] == ["ssh-keyscan"]:
+            return "KEYSCAN_FAILED"
+        if error.returncode == 255 and isinstance(error.stderr, bytes):
+            last = error.stderr.rstrip().split(b"\n")[-1]
+            if last.endswith(b"Permission denied (publickey)."):
+                return "SSH_AUTH"
+            if last.endswith(b"Host key verification failed."):
+                return "HOST_KEY_MISMATCH"
+            if last.endswith((b"Network is unreachable", b"No route to host", b"Connection refused")):
+                return "NETWORK"
+            if last.endswith(b"Connection timed out"):
+                return "SSH_TIMEOUT"
+    return None
+
+
+def report(node, results, previous, now, failure=None):
     hardware = expected(node)
     timestamp(now)
     require(set(results) <= PROBES.keys() and "host_id" in results
@@ -75,10 +103,14 @@ def report(node, results, previous, now):
             and (results.get("fresh_ssh") or results.keys() <= {"host_id", "fresh_ssh"}), "PROBES")
     require(set(previous) <= PROBES.keys()
             and all(timestamp(value) <= now for value in previous.values()), "HISTORY")
+    require(failure is None or (failure in CONNECTION_ERRORS and (
+        not results["host_id"] or results.get("fresh_ssh") is False)), "CONNECTION")
     checks = {}
     for key, reason in PROBES.items():
         value = results.get(key)
         status = "NOT_RUN" if value is None else "PASS" if value else "FAIL"
+        if key in {"host_id", "fresh_ssh"} and value is False and failure:
+            reason = failure
         if key == "workdir" and key in results and value is None:
             status, reason = "BLOCKED", "PROJECT_REQUIRED"
         checks[key] = {"status": status, "reason": "OK" if value else reason,
@@ -178,12 +210,15 @@ def attempt(call):
 def probe(prepared, node, release, sha256):
     try:
         config = connect(prepared, node, release, sha256)
-    except ERRORS:
-        return {"host_id": False}
-    results = {"host_id": True,
-               "fresh_ssh": attempt(lambda: session(config, guest_identity(node)) == "OK")}
-    if not results["fresh_ssh"]:
-        return results
+    except ERRORS as exc:
+        return {"host_id": False}, connection_error(exc)
+    try:
+        valid = session(config, guest_identity(node)) == "OK"
+    except ERRORS as exc:
+        return {"host_id": True, "fresh_ssh": False}, connection_error(exc)
+    results = {"host_id": True, "fresh_ssh": valid}
+    if not valid:
+        return results, None
     for name, command in commands(release).items():
         results[name] = attempt(lambda: session(config, command + " && echo OK") == "OK")
     try:
@@ -196,7 +231,7 @@ print(json.load(sys.stdin)["BackendState"])'"""
     results["vpn_unregistered"] = attempt(lambda: session(config, state) == "NeedsLogin")
     results["sftp"] = attempt(lambda: roundtrip(config) is None)
     results["forwarding"] = attempt(lambda: forwarding(config))
-    return results
+    return results, None
 
 
 def doctor(prepared, node, release, sha256):
@@ -206,8 +241,19 @@ def doctor(prepared, node, release, sha256):
     folder = root / "run-install"
     require(folder.resolve() == folder and folder.is_dir(), "PROVENANCE")
     path = folder / "last-good.json"
-    previous = history(path, record["manifest"])
-    results = probe(root, node, release, sha256)
-    result, status = report(node, results, previous, datetime.now(KST).isoformat(timespec="seconds"))
-    save(path, record["manifest"], result)
-    return result, status
+    manifest = record["manifest"]
+    lock = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Invalid("DOCTOR_BUSY") from exc
+        previous = history(path, manifest)
+        results, failure = probe(root, node, release, sha256)
+        now = datetime.now(KST).isoformat(timespec="seconds")
+        result, status = report(node, results, previous, now, failure)
+        require(history(path, manifest) == previous, "HISTORY_CHANGED")
+        save(path, manifest, result)
+        return result, status
+    finally:
+        os.close(lock)
