@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import re
 import secrets
 import subprocess
+import sys
+import time
 
 from .validation import require
 
@@ -20,8 +22,29 @@ def matches(kind, identity):
     return sorted(set(result.decode("ascii").splitlines()))
 
 
-def cleanup(kind, identity, known):
-    identifiers = matches(kind, identity)
+def cleanup(kind, identity, known, *, delayed=False):
+    def hint():
+        print(f"격리 자원 재확인 요청  docker {kind} ls --all --no-trunc"
+              f" --filter label={LABEL}{identity}", file=sys.stderr)
+
+    def lookup():
+        try:
+            return matches(kind, identity)
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            if delayed:
+                hint()
+            raise
+
+    identifiers = lookup()
+    if delayed:
+        # CLI의 응답 유실 뒤에도 데몬에서 생성 중일 수 있다. 정상 종료는 기다리지 않는다.
+        for _ in range(10):
+            if identifiers:
+                break
+            time.sleep(0.5)
+            identifiers = lookup()
+        if not identifiers:
+            hint()
     if not identifiers:
         return
     require(len(identifiers) == 1 and re.fullmatch(IDENTIFIER[kind], identifiers[0])
@@ -29,7 +52,7 @@ def cleanup(kind, identity, known):
     option = "--force" if kind == "container" else "--no-prune"
     # --rm과 경합할 수 있다. 반환 코드와 무관하게 남은 라벨을 다시 확인한다.
     subprocess.run(["docker", kind, "rm", option, identifiers[0]], capture_output=True, timeout=90)
-    require(not matches(kind, identity), "RESOURCE_REMAINS")
+    require(not lookup(), "RESOURCE_REMAINS")
 
 
 @dataclass
@@ -43,7 +66,10 @@ def reservation(kind):
     owner = Resource(secrets.token_hex(16))
     try:
         yield owner
-    finally:
+    except BaseException:
+        cleanup(kind, owner.identity, owner.identifier, delayed=True)
+        raise
+    else:
         cleanup(kind, owner.identity, owner.identifier)
 
 

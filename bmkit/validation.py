@@ -28,6 +28,19 @@ def require(ok, code):
         raise Invalid(code)
 
 
+def evidence(path, limit):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+            and 0 < info.st_size <= limit and path.resolve() == path, "PROVENANCE")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as file:
+        current = os.fstat(file.fileno())
+        require(os.path.samestat(info, current) and current.st_nlink == 1, "PROVENANCE")
+        data = file.read(limit + 1)
+        require(len(data) == info.st_size, "PROVENANCE")
+        return data
+
+
 def _unique(pairs):
     data = {}
     for key, value in pairs:
