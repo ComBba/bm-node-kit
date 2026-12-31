@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import shutil
 import socket
 import stat
 import subprocess
@@ -58,8 +57,10 @@ def command(target, port, cycle):
 
 
 def confirm(log, fingerprint):
-    require(serial_id(log) == fingerprint and log.count(b"BM_FIRSTBOOT_PRELOGIN") == 1
-            and log.count(b"BM_FIRSTBOOT_SSH_OK") == 1
+    lines = log.splitlines()
+    require(serial_id(log) == fingerprint and log.count(b"BM_HOST_ID ") == 1
+            and log.count(b"BM_FIRSTBOOT_PRELOGIN") == 1 and b"BM_FIRSTBOOT_PRELOGIN" in lines
+            and log.count(b"BM_FIRSTBOOT_SSH_OK") == 1 and b"BM_FIRSTBOOT_SSH_OK" in lines
             and log.index(b"BM_FIRSTBOOT_PRELOGIN") < log.index(b"BM_HOST_ID ")
             < log.index(b"BM_FIRSTBOOT_SSH_OK"), "REBOOT")
     require(not any(marker in log for marker in (
@@ -144,6 +145,30 @@ def copy_identity(folder):
     return tuple(result)
 
 
+def serial_bytes(path, expected):
+    # QEMU가 쓰는 중인 직렬 기록은 비어 있을 수 있다. 교체와 무제한 읽기는 허용하지 않는다.
+    info = path.lstat()
+    limit = 16 * 1024**2
+    require(os.path.samestat(info, expected) and info.st_nlink == 1 and info.st_size <= limit
+            and path.resolve() == path, "SERIAL")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        opened = os.fstat(file.fileno())
+        require(os.path.samestat(expected, opened) and opened.st_nlink == 1, "SERIAL")
+        data = file.read(limit + 1)
+        require(len(data) <= limit, "SERIAL")
+        return data
+
+
+def stop_child(child):
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait(timeout=30)
+
+
 def boot(folder, target, fingerprint, cycle, manifest, runtime, identity, unchanged, prior):
     require(recovery_folder(folder) and type(cycle) is int and 1 <= cycle <= 3, "CYCLE")
     suffix = folder.name.removeprefix("run-recovery-")
@@ -159,6 +184,8 @@ def boot(folder, target, fingerprint, cycle, manifest, runtime, identity, unchan
     unchanged()
     resources(folder)
     require(copy_identity(folder) == identity, "REPLACED")
+    with serial.open("xb") as stream:
+        serial_info = os.fstat(stream.fileno())
     requested, requested_at = stamp()
     with (folder / f"restart-{cycle}.stderr").open("xb") as log, \
          subprocess.Popen(argv, cwd=folder, stdin=subprocess.PIPE,
@@ -175,9 +202,9 @@ def boot(folder, target, fingerprint, cycle, manifest, runtime, identity, unchan
             monitor.call("cont")
             while True:
                 require(time.monotonic() - start < 1800 and monitor.state() == "running", "TIMEOUT")
-                stream = serial.read_bytes()
+                stream = serial_bytes(serial, serial_info)
                 require(b"BM_FIRSTBOOT_FAIL" not in stream, "FIRSTBOOT")
-                if b"BM_FIRSTBOOT_SSH_OK" in stream:
+                if re.search(rb"(?m)^BM_FIRSTBOOT_SSH_OK\r?\n", stream):
                     break
                 time.sleep(1)
             ready, ready_at = stamp()
@@ -209,11 +236,9 @@ def boot(folder, target, fingerprint, cycle, manifest, runtime, identity, unchan
             monitor.call("quit")
             require(child.wait(timeout=30) == 0, "QEMU_EXIT")
         finally:
-            if child.poll() is None:
-                child.terminate()
-                child.wait(timeout=30)
+            stop_child(child)
     guard()
-    confirm(serial.read_bytes(), fingerprint)
+    confirm(serial_bytes(serial, serial_info), fingerprint)
     require(copy_identity(folder) == identity, "REPLACED")
     result["observed_kst"] = datetime.now(KST).isoformat(timespec="seconds")
     with (folder / f"restart-{cycle}.json").open("x") as file:

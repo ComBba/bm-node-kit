@@ -39,7 +39,7 @@ class Budget(unittest.TestCase):
     def test_darwin_copy_reserves_working_space_above_eight_gib(self):
         from bmkit import recovery as r
         with patch.object(r.sys, "platform", "darwin"), patch.object(r, "memory", create=True) as ram, \
-             patch.object(r.shutil, "disk_usage") as usage:
+             patch("shutil.disk_usage") as usage:
             usage.return_value.free = 8 * 1024**3 + 256 * 1024**2 - 1
             with self.assertRaisesRegex(Invalid, "SPACE"):
                 r.resources(Path.cwd())
@@ -50,7 +50,7 @@ class Budget(unittest.TestCase):
 
     def test_linux_does_not_assume_low_pressure_or_a_small_apfs_reserve(self):
         from bmkit import recovery as r
-        with patch.object(r.sys, "platform", "linux"), patch.object(r.shutil, "disk_usage") as usage, \
+        with patch.object(r.sys, "platform", "linux"), patch("shutil.disk_usage") as usage, \
              patch.object(Path, "read_bytes") as data:
             usage.return_value.free = 16 * 1024**3 - 1
             with self.assertRaisesRegex(Invalid, "SPACE"):
@@ -201,7 +201,7 @@ class Recovery(unittest.TestCase):
                  patch.object(self.recovery, "client_identity"), \
                  patch.object(self.recovery, "confirm_metadata"), \
                  patch.object(self.recovery.sys, "platform", "darwin"), \
-                 patch.object(self.recovery.shutil, "disk_usage") as usage, \
+                 patch("shutil.disk_usage") as usage, \
                  patch.object(self.recovery, "clone", return_value=root/"run-recovery") as clone, \
                  patch.object(self.recovery, "copy_identity", return_value=(1, 2)), \
                  patch.object(self.recovery, "boot") as boot:
@@ -291,7 +291,8 @@ class Recovery(unittest.TestCase):
         for wrong in (b"", self.log+self.log, self.log.replace(b"BM_FIRSTBOOT_PRELOGIN", b"none"),
                       self.log.replace(b"BM_FIRSTBOOT_SSH_OK", b"BM_FIRSTBOOT_FAIL"),
                       b"BM_GRANT_CONSUMED\n" + self.log, b"BM_LATE_OK\n" + self.log,
-                      self.log + b"BM_INSTALL_ERROR"):
+                      self.log + b"BM_INSTALL_ERROR", self.log.replace(b"SSH_OK", b"SSH_OK_PENDING"),
+                      self.log.replace(b"PRELOGIN", b"PRELOGIN_EXTRA"), b"BM_HOST_ID other\n" + self.log):
             with self.assertRaises(Invalid):
                 self.recovery.confirm(wrong, self.key)
         with self.assertRaises(Invalid):
@@ -437,6 +438,37 @@ class Recovery(unittest.TestCase):
         self.assertFalse(late["within_5_minutes_after_marker"])
         self.assertIsNone(late["request_to_ssh_seconds"])
 
+    def test_guest_cleanup_targets_only_the_child_and_reaps_an_ignored_stop(self):
+        from unittest.mock import Mock
+        import subprocess
+        for status in (None, 2):
+            with self.subTest(status=status):
+                child = Mock()
+                child.poll.return_value = status
+                child.wait.side_effect = [subprocess.TimeoutExpired("guest", 30), -9]
+                self.recovery.stop_child(child)
+                if status is None:
+                    child.terminate.assert_called_once_with()
+                    child.kill.assert_called_once_with()
+                    self.assertEqual(child.wait.call_count, 2)
+                    self.assertTrue(all(0 < c.kwargs["timeout"] <= 30 for c in child.wait.call_args_list))
+                else:
+                    child.terminate.assert_not_called()
+                    child.kill.assert_not_called()
+
+    def test_cli_rejects_incomplete_scope_and_never_echoes_local_arguments(self):
+        import io
+        r = self.recovery
+        good = ["--lab", "--node", "node02", "--sha256", "b"*64, "--release", "noble-r9700-v1",
+                "--prepared", "private-synthetic"]
+        for args in (good[1:], good + ["--runtime", "wrong"], good + ["--device", "invalid"]):
+            with self.subTest(args=args), patch.object(r.sys, "argv", ["recovery", *args]), \
+                 patch.object(r.sys, "stderr", io.StringIO()) as err, patch.object(r, "run") as run:
+                self.assertEqual(r.main(), 2)
+                self.assertIn("ARGUMENTS", err.getvalue())
+                self.assertNotIn("private-synthetic", err.getvalue())
+                run.assert_not_called()
+
     def test_virtual_boot_protocol_records_real_boundaries_only_for_unchanged_copy(self):
         import io
         import json
@@ -444,7 +476,7 @@ class Recovery(unittest.TestCase):
         from unittest.mock import MagicMock
         from bmkit.monitor import WRITES
 
-        for replace in ("prelaunch", "space", "shutdown", None):
+        for replace in ("prelaunch", "space", "shutdown", "before-cont", "serial", "access", "pre-io", None):
             with self.subTest(replace=replace), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp).resolve()
                 self.prior(root)
@@ -461,7 +493,13 @@ class Recovery(unittest.TestCase):
                 def start(args, **kwargs):
                     self.assertNotIn("lab.iso", " ".join(args))
                     log = args[args.index("-serial")+1].removeprefix("file:")
-                    (folder / log).write_bytes(self.log)
+                    if replace == "serial" and log == "restart-2.log":
+                        path = folder / log
+                        if path.exists():
+                            path.rename(folder / "old-log")
+                        path.symlink_to(folder / "restart-1.log")
+                    else:
+                        (folder / log).write_bytes(self.log)
                     child = MagicMock()
                     child.__enter__.return_value = child
                     child.poll.return_value = 0
@@ -473,7 +511,7 @@ class Recovery(unittest.TestCase):
                 def monitor(child):
                     instance = MagicMock()
                     instance.state.side_effect = ["prelaunch", "running", "shutdown"]
-                    instance.snapshot.side_effect = [before, after]
+                    instance.snapshot.side_effect = [after if replace == "pre-io" else before, after]
                     def execute(command):
                         calls.append(command)
                         if replace == "shutdown" and command == "quit":
@@ -483,12 +521,15 @@ class Recovery(unittest.TestCase):
 
                 def capacity(path, *, replica, extra=0):
                     self.assertTrue(replica)
-                    if path == folder and replace == "space":
+                    if path == folder and (replace == "space" or (replace == "before-cont" and launch.called)):
                         raise Invalid("SPACE")
 
                 def authenticate(path, port, expected):
                     self.assertEqual(expected, self.key)
-                    (path / "known_hosts").write_bytes((root / "run-install/known_hosts").read_bytes())
+                    data = (root / "run-install/known_hosts").read_bytes()
+                    if replace == "access" and path.name.endswith("-2"):
+                        data = data.replace(b"dGVzdA==", b"b3RoZXI=")
+                    (path / "known_hosts").write_bytes(data)
                     return []
 
                 r = self.recovery
@@ -507,11 +548,20 @@ class Recovery(unittest.TestCase):
                       patch.object(r.sys, "stdout", new_callable=io.StringIO) as output):
                     sock.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 23456)
                     if replace:
-                        with self.assertRaisesRegex(Invalid, "SPACE" if replace == "space" else "REPLACED"):
+                        expected = {"before-cont": "SPACE", "space": "SPACE", "pre-io": "INITIAL_IO",
+                                    "serial": "SERIAL", "access": "HOST_ID"}.get(replace, "REPLACED")
+                        with self.assertRaisesRegex(Invalid, expected):
                             r.run(root, "node02", "noble-r9700-v1", "f"*64)
+                        if replace in ("serial", "access"):
+                            self.assertEqual(launch.call_count, 2)
+                            self.assertEqual(sftp.call_count, 1)
+                            self.assertEqual(json.loads(output.getvalue())["cycle"], 1)
+                            self.assertEqual(list(folder.glob("*.json")), [folder / "restart-1.json"])
+                            self.assertFalse((folder / "restart-3.log").exists())
+                            continue
                         if replace == "space":
                             launch.assert_not_called()
-                        if replace in ("space", "prelaunch"):
+                        if replace in ("space", "prelaunch", "before-cont", "pre-io"):
                             self.assertNotIn("cont", calls)
                             sftp.assert_not_called()
                         self.assertEqual(output.getvalue(), "")
