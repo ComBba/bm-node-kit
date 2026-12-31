@@ -208,7 +208,7 @@ class Doctor(unittest.TestCase):
         self.assertEqual(work.read_text(), "untouched")
         work.unlink()
         work.mkdir(mode=0o700)
-        self.assertEqual(run(), "UNSAFE")
+        self.assertEqual(run(), "DIFFERENT")
         self.assertEqual(list(work.iterdir()), [])
         self.assertEqual(work.stat().st_uid, os.getuid())
 
@@ -309,6 +309,54 @@ class Doctor(unittest.TestCase):
             with self.assertRaises(Invalid):
                 self.diagnose()
         self.assertEqual(path.read_text(), changed)
+
+    def test_legacy_workdir_future_time_is_rejected_before_migration(self):
+        path = self.preparation()
+        original = json.dumps({"manifest": self.manifest,
+                               "success": {"workdir": "9999-01-01T00:00:00+09:00"}})
+        path.write_text(original)
+        with (patch.object(self.ops, "preflight"),
+              patch.object(self.ops, "probe", return_value=(self.success, {})),
+              self.assertRaisesRegex(Invalid, "^HISTORY$")):
+            self.diagnose()
+        self.assertEqual(path.read_text(), original)
+
+    def test_history_changes_hidden_by_migration_are_preserved(self):
+        path = self.preparation()
+        empty = {"manifest": self.manifest, "success": {}}
+        for before, after in (
+            ({"success": {"workdir": "2020-01-01T00:00:00+09:00"}},
+             {"success": {"workdir": "2020-01-02T00:00:00+09:00"}}),
+            ({}, {"workdir_policy": "access-v1"}),
+            ({"success": {"orca_runtime": self.now}}, {"success": {"node_mirror": self.now}}),
+        ):
+            path.write_text(json.dumps(empty | before))
+            changed = json.dumps(empty | after)
+
+            def probe(*args):
+                path.write_text(changed)
+                return self.success, {}
+
+            with (self.subTest(change=after), patch.object(self.ops, "preflight"),
+                  patch.object(self.ops, "probe", side_effect=probe)):
+                with self.assertRaisesRegex(Invalid, "^HISTORY_CHANGED$"):
+                    self.diagnose()
+                self.assertEqual(path.read_text(), changed)
+
+    def test_normal_legacy_migration_excludes_only_old_workdir_success(self):
+        path = self.preparation()
+        old = "2020-01-01T00:00:00+09:00"
+        path.write_text(json.dumps({"manifest": self.manifest,
+                                    "success": {"workdir": old, "sftp": old}}))
+        with (patch.object(self.ops, "preflight"),
+              patch.object(self.ops, "probe", return_value=({"host_id": True, "fresh_ssh": False}, {}))):
+            result, code = self.diagnose()
+        self.assertEqual(code, 1)
+        self.assertIsNone(result["checks"]["workdir"]["last_ok_kst"])
+        self.assertEqual(result["checks"]["sftp"]["last_ok_kst"], old)
+        self.assertEqual(json.loads(path.read_text())["workdir_policy"], "access-v1")
+        self.assertEqual(self.ops.history(path, self.manifest)["sftp"], old)
+        self.assertNotIn("workdir", self.ops.history(path, self.manifest))
 
     def test_busy_diagnosis_stops_without_outbound_attempt_or_history(self):
         import fcntl
@@ -562,3 +610,34 @@ class Doctor(unittest.TestCase):
             self.assertEqual(str(failure.exception), "PROVENANCE")
             connect.assert_not_called()
         self.assertEqual(list(other.iterdir()), [])
+
+    def test_workspace_comparison_is_independent_of_access_and_stage(self):
+        for token, access, match, stage, rc in (
+            ("OK", "PASS", "MATCH", False, 3),
+            ("OK+STAGED", "PASS", "MATCH", True, 3),
+            ("DIFFERENT", "PASS", "DIFFERENT", False, 3),
+            ("DIFFERENT+STAGED", "PASS", "DIFFERENT", True, 3),
+            ("MISSING+STAGED", "BLOCKED", "NOT_RUN", True, 3),
+            ("PARENT_MISSING", "BLOCKED", "NOT_RUN", None, 3),
+            ("UNSAFE", "FAIL", "NOT_RUN", None, 1),
+        ):
+            with self.subTest(token=token), patch.object(self.ops, "session", return_value=token):
+                probe = dict(self.ops.checks([], self.node, "noble-r9700-v1"))["workdir"]
+                result, actual = self.ops.report(self.node, self.success | {"workdir": probe()}, {}, self.now)
+                check = result["checks"]["workdir"]
+                self.assertEqual(actual, rc)
+                self.assertEqual(check["status"], access)
+                self.assertEqual(check["deployment"], match)
+                self.assertIs(check["staging_present"], stage)
+                if token == "PARENT_MISSING":
+                    self.assertEqual(check["reason"], "PARENT_REQUIRED")
+
+    def test_workdir_history_is_bound_to_the_new_access_policy(self):
+        path = self.folder / "last-good.json"
+        old = {"manifest": self.manifest, "success": {"sftp": self.now, "workdir": self.now}}
+        path.write_text(json.dumps(old))
+        self.assertEqual(self.ops.history(path, self.manifest), {"sftp": self.now})
+        self.assertEqual(json.loads(path.read_text()), old)
+        result, _ = self.ops.report(self.node, self.success, {}, self.now)
+        self.ops.save(path, self.manifest, result)
+        self.assertEqual(self.ops.history(path, self.manifest)["workdir"], self.now)
