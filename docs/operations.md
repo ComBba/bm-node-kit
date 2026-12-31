@@ -1,0 +1,45 @@
+# M4 가상 노드 원격 진단
+
+목표는 화면 로그인 없이 **새 SSH 명령이 성공하는지** 확인하는 것이다. 대상은 [UEFI 시험](lab.md)의 전용 QEMU 한 대다. 실물 주소·포트·사용자·계정을 입력받지 않는다. 사설망 등록이나 장비 설치를 승인하는 기능은 없다.
+
+## 재현
+
+다른 실험의 영수증, 허가 소비 기록, 키, 직렬 로그를 섞지 않는다. 실행 중인 설치 VM에서 `bmkit.labcheck`가 성공한 뒤 종료 요청 전에 실행한다. `BM_OUT`은 해당 매체의 전용 폴더, `BM_CONFIRMED`는 별도로 확인한 동일 ISO의 SHA256이다. 여기서 쓰는 호스트와 파일 이름은 모두 가상 시험 전용이다.
+
+```sh
+set -- --lab --prepared "$BM_OUT" --node node02 --release noble-r9700-v1 --sha256 "$BM_CONFIRMED"
+python3 -B -m bmkit doctor "$@"
+```
+
+1. 관리 PC에서 영수증·이미지·허가·가상 하드웨어와 시험 키 쌍을 확인한다. [ssh-keyscan](https://man.openbsd.org/ssh-keyscan.1) 결과는 독립 직렬 채널에서 얻은 단일 지문과 대조한다. 첫 일치 때만 전용 `known_hosts`를 생성한다. 기존 파일과 다르거나 직렬 근거가 없으면 중단한다.
+2. [OpenSSH 설정](https://man.openbsd.org/ssh_config.5)으로 루프백 대상과 전용 신원 파일을 고정한다. 전역 설정·에이전트·기존 연결 재사용·비밀번호 입력을 차단한다. [ssh -G](https://man.openbsd.org/ssh.1)에서 시험 키가 사라져도 기본 키 경로로 돌아가지 않도록 `IdentityFile`을 쓴다. 원격 명령이 가상 제조사, 보드, 제어 장치, 호스트명, 사용자와 첫 부팅 서비스를 함께 확인해야 다음 시험을 시작한다.
+3. [OpenSSH 서비스](https://ubuntu.com/os/docs/latest/how-to/security/ssh/openssh-server/) 활성·자동 시작과 DHCP 주소, 루트 장치, 홈에서 임시 프로그램 실행을 확인한다. `$HOME/bm-setup`은 새로 만들지 않고 소유자·실경로·읽기·쓰기·탐색 권한과 그룹·기타 사용자 쓰기 금지를 확인한다. 폴더가 없으면 해당 항목은 BLOCKED다. 홈에서 성공해도 프로젝트 성공으로 대체할 수 없다.
+4. 비대화형 Codex CLI 판본, Node 미러 아카이브 해시와 설치본 판본, 미등록 VPN 서비스 상태를 각각 확인한다. [SFTP](https://man.openbsd.org/sftp.1)로 전용 임시 경로에서 임의의 16 KiB를 왕복해 바이트를 대조한다. 전달 검사는 게스트 내부 루프백의 SSH 포트에 한정한다. 관리 PC에 새 수신 포트를 열지 않는다. GPU와 큐의 기동 여부는 진단의 선행 조건이 아니다.
+
+|종료|판정과 복구|
+|---|---|
+|1|FAIL. `HOST_KEY_MISMATCH`면 기존 신뢰 기록을 보존하고 독립 채널부터 다시 대조한다. `SSH_AUTH`면 시험 키 쌍, `NETWORK`·`SSH_TIMEOUT`이면 가상 NIC와 서비스부터 확인한다. 원문을 저장하지 않으며 해석할 수 없을 때는 해당 단계만 표시한다. 신원·첫 명령 실패 후 후속 검사는 NOT_RUN이다.|
+|2|인수·근거·기록 오류 또는 동시 진단. 다른 작업을 중단하지 않고 경로와 판본을 재확인한다.|
+|3|확인 가능한 가상 검사에 실패가 없다. 실물·등록·인증 등은 BLOCKED로 남는다. 실물 승격을 뜻하는 종료 0은 없다.|
+
+결과는 표준 출력 JSON으로 반환한다. 같은 설치 매니페스트의 **항목별 마지막 성공 KST**만 전용 `run-install/last-good.json`에 원자적으로 기록한다. 이전 실험의 `orca_runtime` 시각은 검사 내용에 맞게 `node_mirror`에만 대응한다. 중복 시각 항목·미래 기록·링크를 거부한다. 진단 중 이력이 달라지면 교체를 중단한다. 재시도는 새 세션으로 한다. SFTP 전송이 중단돼도 사용자의 기존 파일이나 다른 전송 폴더를 일괄 삭제하지 않는다.
+
+## 사설 경로와 계정의 경계
+
+[오프라인 공급물](supply.md) 검사 후 캐시에 해당 패키지가 있고 로컬 Docker에 고정한 amd64 기반 이미지가 있을 때만 다음을 실행한다.
+
+```sh
+python3 -B -m bmkit.vpnlab --lab --cache "$BM_CACHE" --release noble-r9700-v1
+```
+
+고정한 Tailscale 1.106.6 패키지만 표준 입력으로 전달한다. 외부망·호스트 마운트·추가 권한이 없는 읽기 전용 컨테이너에서 일반 사용자로 [사용자 공간 데몬](https://tailscale.com/docs/concepts/userspace-networking)을 실행한다. 메모리 상태로 시작해 [NeedsLogin](https://tailscale.com/docs/reference/tailscale-cli)을 확인하고 종료·조회 실패·재기동을 검증한다. 종료 1은 공급물·격리·검사 실패, 2는 인수 오류, 3은 재기동 PASS·등록 BLOCKED다.
+
+- **VPN**은 사설 경로다. TCP 22번은 OpenSSH가 처리한다. 해당 포트를 가로채는 [Tailscale SSH](https://tailscale.com/docs/features/tailscale-ssh)는 활성화하지 않는다. 장애 때는 기존 SSH를 보존하고 데몬과 [등록 키·장치 만료](https://tailscale.com/docs/features/access-control/auth-keys), 경로·이름 해석을 구분한다. 실제 VPN 연결과 재접속은 미검증이다.
+- **Orca**는 [Remote hosts 안내](https://orca.dev/docs/ssh)와 설치된 1.4.327의 CLI 가이드를 대조했다. 승인된 호스트가 있어야 원격 절대 경로를 열 수 있다. SSH가 정상이라면 홈 실행·전달·SFTP·고정 Node 미러를 점검한 뒤 관리 서버 설치·복구 상태와 새 터미널의 사용자·작업 경로를 별도로 확인한다. 서버 등록·업데이트·복원과 실제 터미널은 실행하지 않았다.
+- **Codex**는 [CLI 설치](https://learn.chatgpt.com/docs/codex/cli)와 [계정 인증](https://learn.chatgpt.com/docs/auth?surface=cli)을 따로 판정한다. 버전 확인만 실행한다. 계정 로그인·인증 정보 복사·추론은 하지 않는다.
+
+## 2026-12-31 KST 확인 범위
+
+- 이전 가상 실행본과 이식 시점 `d8453b6`의 진단·격리 모듈을 대조했다. 이전 node02 VM에서 진단 두 차례 모두 당시 항목 12 PASS·5 BLOCKED(종료 3)였다. 별도 격리 데몬은 재기동 PASS·등록 BLOCKED(3)였다. 설치된 Orca 1.4.327의 Linux x64 glibc용 Node 실행 파일은 고정한 24.22.3 아카이브의 실행 파일과 일치했다.
+- 변경 뒤에는 합성 장애, 임시 폴더와 신원 선택을 시험했다. OpenSSH 10.5p1에서 경로 5종 모두 시험 파일이 있을 때 전체 설정이 이전과 같았고 없을 때도 전용 경로 하나만 선택했다. 이전 VM 결과에는 새 작업 폴더·예외 분류를 소급 적용하지 않는다.
+- 위 공식 문서와 설치본 가이드는 같은 날 확인했다. 실제 LAN·VPN·Orca·Codex 계정과 GPU·큐 장애 중 실장비 원격 복구는 BLOCKED다. 이전 [설치·추적 시험](lab.md)과 구분한다. 운영 변경·복원과 재부팅은 후속 검증 단위다.

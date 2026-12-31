@@ -4,7 +4,7 @@
 
 ## 1분 안에 계획 확인하기
 
-저장소 루트에서 Python 3.12와 표준 라이브러리로 실행한다. 네트워크, 관리자 권한, 별도 패키지는 필요 없다.
+저장소 루트에서 Python 3.12와 표준 라이브러리로 실행한다. 계획 확인에는 네트워크, 관리자 권한, 별도 패키지가 필요 없다. 전체 회귀 시험에는 Unix 환경과 OpenSSH 클라이언트가 필요하다.
 
 ```sh
 python3 -B -m bmkit plan
@@ -59,6 +59,8 @@ python3 -B -m bmkit plan --local "$PRIVATE_INVENTORY"
 [공급물 검증과 격리 설치](docs/supply.md)에서 `noble-r9700-v1`의 원본과 서명을 확인하고 저장소 밖에 캐시한다. `bmkit.acquire`는 누락분만 받고 `bmkit.supply`는 선택한 사본의 모든 파일을 검증한다. `bmkit.offline`은 외부망을 차단한 새 amd64 컨테이너에서 설치·실행을 확인한다. `--desktop`으로 원본 Desktop의 최소 파일 시스템에서도 반복한다. 이미지 부팅·장비 승인·계정 연결은 포함하지 않는다.
 
 [UEFI 가상 설치와 거부 시험](docs/lab.md) · 실물 설치와 USB 기록은 지원하지 않는다.
+
+[가상 노드 원격 진단](docs/operations.md) · 새 SSH 명령, 작업 폴더, SFTP와 미등록 데몬을 확인한다. 실제 LAN·VPN·Orca 연결과 계정 인증은 보류한다.
 
 [조립과 배선](docs/assembly.md) · [마일스톤과 복구](docs/roadmap.md) · [진행 기록](STATUS.md) · [작업 규칙](AGENTS.md)
 

@@ -30,6 +30,7 @@ builder/offline.sh
 defaults/common.json
 docs/assembly.md
 docs/lab.md
+docs/operations.md
 docs/publish.md
 docs/roadmap.md
 docs/supply.md
