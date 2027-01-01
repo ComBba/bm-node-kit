@@ -13,6 +13,9 @@
 !builder/late.sh
 !builder/firstboot.sh
 !builder/bm-firstboot.service
+!builder/physical-late.sh
+!builder/physical-firstboot.sh
+!builder/bm-physical-firstboot.service
 !locks/noble-r9700-v1.json
 !tests/*.py
 !schema/*.json

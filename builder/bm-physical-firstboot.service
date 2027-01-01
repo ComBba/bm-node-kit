@@ -1,0 +1,14 @@
+[Unit]
+Description=BM physical installation first boot checks
+After=cloud-init.service ssh.service
+Requires=ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/bm/physical-firstboot.sh
+StandardOutput=journal+console
+StandardError=journal+console
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
