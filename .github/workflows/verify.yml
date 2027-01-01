@@ -26,6 +26,12 @@ jobs:
           echo "79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e  $archive" | sha256sum -c -
           tar -xzf "$archive" gitleaks
           ./gitleaks git --redact=100 --ignore-gitleaks-allow --log-opts=HEAD "$GITHUB_WORKSPACE"
+      - name: 합성 ISO 소유권 검사 도구 준비
+        run: |
+          if ! command -v xorriso >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends xorriso
+          fi
       - name: 공개 파일과 합성 입력 검사
         run: |
           python3 -B tools/public.py --history
